@@ -199,7 +199,9 @@ fn main() -> AppExit {
     if headless_shot {
         app.add_systems(Update, screenshot_and_exit);
     }
-    app.run()
+    let exit = app.run();
+    bevy::render::render_resource::nvf_stop_pipeline_pools();
+    exit
 }
 
 /// F12 and Esc in --weapon-review (the browser's `keys` has its own).

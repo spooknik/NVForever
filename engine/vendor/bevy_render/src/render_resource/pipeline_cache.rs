@@ -187,21 +187,108 @@ pub static RENDER_DEVICE_API_GATE: std::sync::RwLock<()> = std::sync::RwLock::ne
 /// async-task may discard a cancelled task's output after the compilation guard is released.
 /// Taking the value transfers it to the render thread's cache, as upstream does.
 #[derive(Debug)]
-pub struct PipelineTaskOutput<T>(Option<T>);
+pub struct PipelineTaskOutput<T> {
+    value: Option<T>,
+    _active: Option<ActivePipelineTaskGuard<'static>>,
+}
 
 impl<T> PipelineTaskOutput<T> {
+    fn new(value: T, active: Option<ActivePipelineTaskGuard<'static>>) -> Self {
+        Self {
+            value: Some(value),
+            _active: active,
+        }
+    }
+
     fn into_inner(mut self) -> T {
-        self.0.take().unwrap()
+        self.value.take().unwrap()
     }
 }
 
 impl<T> Drop for PipelineTaskOutput<T> {
     fn drop(&mut self) {
-        if self.0.is_some() {
+        if self.value.is_some() {
             let _gate = RENDER_DEVICE_API_GATE
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            drop(self.0.take());
+            drop(self.value.take());
+        }
+        // Field drop order guarantees `value` is destroyed under `RENDER_DEVICE_API_GATE`
+        // before `_active` decrements `NVF_ACTIVE_PIPELINE_TASKS`.
+    }
+}
+
+/// Set by [`nvf_stop_pipeline_pools`] at process teardown so queued pipeline tasks skip
+/// driver work and no new tasks are spawned into background pools.
+static NVF_PIPELINES_STOPPING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether pipeline pool teardown has begun ([`nvf_stop_pipeline_pools`]).
+pub fn nvf_pipelines_stopping() -> bool {
+    NVF_PIPELINES_STOPPING.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Tracks background pipeline tasks from spawn until after all captured GPU handles
+/// (`RenderDevice`, `PipelineManifest`, `wgpu::PipelineCache`, `PipelineTaskOutput`)
+/// have been dropped.
+#[derive(Debug)]
+struct ActivePipelineTasks {
+    count: Mutex<usize>,
+    zero: std::sync::Condvar,
+}
+
+impl ActivePipelineTasks {
+    const fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            zero: std::sync::Condvar::new(),
+        }
+    }
+
+    fn enter(&self) -> ActivePipelineTaskGuard<'_> {
+        let mut n = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *n += 1;
+        ActivePipelineTaskGuard(self)
+    }
+
+    fn wait_empty(&self) {
+        let mut n = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *n > 0 {
+            n = self.zero.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActivePipelineTaskGuard<'a>(&'a ActivePipelineTasks);
+
+impl Drop for ActivePipelineTaskGuard<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.0.zero.notify_all();
+        }
+    }
+}
+
+static NVF_ACTIVE_PIPELINE_TASKS: ActivePipelineTasks = ActivePipelineTasks::new();
+
+/// Ensures captured GPU handles (`inner`) drop under `RENDER_DEVICE_API_GATE` and strictly
+/// before `_active` signals task completion, even if an async task is cancelled before its
+/// first poll.
+struct GuardedPayload<T> {
+    inner: Option<T>,
+    _active: Option<ActivePipelineTaskGuard<'static>>,
+}
+
+impl<T> Drop for GuardedPayload<T> {
+    fn drop(&mut self) {
+        if self.inner.is_some() {
+            let _gate = RENDER_DEVICE_API_GATE
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(self.inner.take());
         }
     }
 }
@@ -1292,14 +1379,20 @@ impl PipelineCache {
     /// NVForever pipeline list: hand the list's next pipelines whose shaders have loaded to
     /// its pool, keeping at most two a thread in flight (`nvf_manifest.rs`).
     fn nvf_feed_manifest(&mut self) {
+        if nvf_pipelines_stopping() {
+            return;
+        }
         let Some(manifest) = self.nvf_manifest.clone() else {
             return;
         };
         if self.synchronous_pipeline_compilation || !manifest.loaded() {
             return;
         }
-        let Some(pool) = nvf_list_pool() else { return };
-        let cap = pool.thread_num() * 2;
+        let threads = nvf_list_pool_threads();
+        if threads == 0 {
+            return;
+        }
+        let cap = threads * 2;
         let in_flight = manifest.in_flight.load(core::sync::atomic::Ordering::Relaxed) as usize;
         if in_flight >= cap || manifest.queued() == 0 {
             return;
@@ -1313,6 +1406,9 @@ impl PipelineCache {
         });
         drop(cache);
         for entry in next {
+            if nvf_pipelines_stopping() {
+                break;
+            }
             manifest
                 .in_flight
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1324,16 +1420,37 @@ impl PipelineCache {
                 wgpu_pipeline_cache: self.wgpu_pipeline_cache.clone(),
                 manifest: manifest.clone(),
             };
-            pool.spawn(async move {
+            let active = NVF_ACTIVE_PIPELINE_TASKS.enter();
+            let mut payload = GuardedPayload {
+                inner: Some((job, entry)),
+                _active: Some(active),
+            };
+            let spawned = nvf_spawn_list(async move {
+                // `_active` is declared first so it drops last, after `_gate` and after
+                // `job` (holding `RenderDevice`, `wgpu::PipelineCache`, `Arc<PipelineManifest>`)
+                // have both dropped.
+                let _active = payload._active.take();
                 let _gate = RENDER_DEVICE_API_GATE
                     .read()
                     .unwrap_or_else(PoisonError::into_inner);
-                job.build(entry);
-                job.manifest
+                if let Some((job, entry)) = payload.inner.take() {
+                    if !nvf_pipelines_stopping() {
+                        job.build(entry);
+                    }
+                    job.manifest
+                        .in_flight
+                        .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                    // Drop `job` (and any last `Arc<PipelineManifest>` holding built wgpu
+                    // pipelines) strictly inside `_gate` and before `_active` drops.
+                    drop(job);
+                }
+            });
+            if !spawned {
+                manifest
                     .in_flight
                     .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
-            })
-            .detach();
+                break;
+            }
         }
     }
 
@@ -1402,6 +1519,9 @@ impl NvfListJob {
     /// that fails (to compose, or to create: it runs inside an error scope, so a stale entry
     /// is no render error) drops it from the list.
     fn build(&self, entry: Arc<nvf_manifest::Entry>) {
+        if nvf_pipelines_stopping() {
+            return;
+        }
         let recipe = &entry.recipe;
         let steps = {
             let mut cache = self.shader_cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1454,6 +1574,9 @@ impl NvfListJob {
         let Some(claim) = entry.try_claim() else {
             return;
         };
+        if nvf_pipelines_stopping() {
+            return;
+        }
         let (Recipe::Render { immediate_size, .. } | Recipe::Compute { immediate_size, .. }) =
             recipe;
         let bind_group_layouts = {
@@ -1661,62 +1784,260 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
     not(target_os = "macos"),
     feature = "multi_threaded"
 ))]
-fn create_pipeline_task(
-    task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
-    sync: bool,
-) -> CachedPipelineState {
-    // NVForever Streamline integration: the compilation futures below contain synchronous
-    // driver work. Keep the guard inside the task, including while it waits to start.
-    let task = async move {
-        let _gate = RENDER_DEVICE_API_GATE
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        PipelineTaskOutput(Some(bevy_tasks::block_on(task)))
-    };
-    if !sync {
-        if let Some(pool) = nvf_compile_pool() {
-            return CachedPipelineState::Creating(pool.spawn(task));
-        }
-        return CachedPipelineState::Creating(bevy_tasks::AsyncComputeTaskPool::get().spawn(task));
-    }
-
-    match bevy_tasks::block_on(task).into_inner() {
-        Ok(pipeline) => CachedPipelineState::Ok(pipeline),
-        Err(err) => CachedPipelineState::Err(err),
-    }
+enum PoolSlot {
+    Uninit,
+    Disabled,
+    Running(bevy_tasks::TaskPool),
+    Stopped,
 }
 
-/// NVForever compile pool: pipelines compile on a pool of their own, not on Bevy's async
-/// compute pool. A pipeline the driver has not compiled before takes it 0.6-0.8 s of one
-/// thread, and the async compute pool has 25 % of the logical cores, at most 4, shared with
-/// the game's loading work: at a Novac start on a cold driver cache 200 pipelines waited 191 s
-/// in all for a thread and the screen 5.7 s for them; with 12 threads 3.7 s [observed
-/// 2026-11-19, `NVF_PLAY_TEST_SPIRV_SALT`, `NVF_PLAY_TEST_ASYNC_THREADS=12`]. The pool has a
-/// quarter of the logical cores, from 2 to 8 threads; `NVF_PIPELINE_THREADS=<n>` sets it,
-/// and 0 compiles on the async compute pool as upstream does. Its threads sleep when nothing
-/// compiles; with the driver's cache warm a pipeline takes them a few milliseconds.
 #[cfg(all(
     not(target_arch = "wasm32"),
     not(target_os = "macos"),
     feature = "multi_threaded"
 ))]
-fn nvf_compile_pool() -> Option<&'static bevy_tasks::TaskPool> {
-    static POOL: std::sync::OnceLock<Option<bevy_tasks::TaskPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
+impl PoolSlot {
+    fn take_and_stop(&mut self) -> Option<bevy_tasks::TaskPool> {
+        let prev = mem::replace(self, PoolSlot::Stopped);
+        match prev {
+            PoolSlot::Running(pool) => Some(pool),
+            PoolSlot::Uninit | PoolSlot::Disabled | PoolSlot::Stopped => None,
+        }
+    }
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+static NVF_COMPILE_POOL: Mutex<PoolSlot> = Mutex::new(PoolSlot::Uninit);
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+static NVF_LIST_POOL: Mutex<PoolSlot> = Mutex::new(PoolSlot::Uninit);
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+fn ensure_compile_pool(slot: &mut PoolSlot) -> Option<&bevy_tasks::TaskPool> {
+    if matches!(*slot, PoolSlot::Uninit) {
+        if nvf_pipelines_stopping() {
+            *slot = PoolSlot::Stopped;
+            return None;
+        }
         let cores = std::thread::available_parallelism().map_or(4, usize::from);
         let threads = nvf_compile_threads(
             std::env::var("NVF_PIPELINE_THREADS").ok().as_deref(),
             cores,
         );
         bevy_log::info!("pipeline compile pool: {threads} threads ({cores} logical cores)");
-        (threads > 0).then(|| {
+        *slot = if threads > 0 {
+            PoolSlot::Running(
+                bevy_tasks::TaskPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name("Pipeline Compile Pool".into())
+                    .build(),
+            )
+        } else {
+            PoolSlot::Disabled
+        };
+    }
+    match slot {
+        PoolSlot::Running(pool) => Some(pool),
+        PoolSlot::Uninit | PoolSlot::Disabled | PoolSlot::Stopped => None,
+    }
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+fn compile_pool_enabled() -> bool {
+    let mut slot = NVF_COMPILE_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ensure_compile_pool(&mut slot).is_some()
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+fn ensure_list_pool(slot: &mut PoolSlot) -> Option<&bevy_tasks::TaskPool> {
+    if matches!(*slot, PoolSlot::Uninit) {
+        if nvf_pipelines_stopping() {
+            *slot = PoolSlot::Stopped;
+            return None;
+        }
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        let threads = (nvf_compile_threads(None, cores) / 2).max(1);
+        bevy_log::info!("pipeline list pool: {threads} threads");
+        *slot = PoolSlot::Running(
             bevy_tasks::TaskPoolBuilder::new()
                 .num_threads(threads)
-                .thread_name("Pipeline Compile Pool".into())
-                .build()
-        })
-    })
-    .as_ref()
+                .thread_name("Pipeline List Pool".into())
+                .build(),
+        );
+    }
+    match slot {
+        PoolSlot::Running(pool) => Some(pool),
+        PoolSlot::Uninit | PoolSlot::Disabled | PoolSlot::Stopped => None,
+    }
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+fn nvf_list_pool_threads() -> usize {
+    // `NVF_PIPELINE_THREADS=0` is upstream's path: no pool of the list's either (its builds
+    // would otherwise make the game's tasks wait for them on the async compute pool).
+    if nvf_pipelines_stopping() || !compile_pool_enabled() {
+        return 0;
+    }
+    let mut slot = NVF_LIST_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    ensure_list_pool(&mut slot).map_or(0, bevy_tasks::TaskPool::thread_num)
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+fn nvf_spawn_list(task: impl Future<Output = ()> + Send + 'static) -> bool {
+    if nvf_pipelines_stopping() || !compile_pool_enabled() {
+        return false;
+    }
+    let mut slot = NVF_LIST_POOL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(pool) = ensure_list_pool(&mut slot) else {
+        return false;
+    };
+    pool.spawn(task).detach();
+    true
+}
+
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+)))]
+fn nvf_list_pool_threads() -> usize {
+    0
+}
+
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+)))]
+fn nvf_spawn_list(_task: impl Future<Output = ()> + Send + 'static) -> bool {
+    false
+}
+
+/// NVForever teardown: stop and join the background pipeline task pools and wait for any
+/// in-flight pipeline tasks (including `NVF_PIPELINE_THREADS=0` tasks on
+/// `AsyncComputeTaskPool`) to finish and drop all GPU handles.
+///
+/// Called from `main` after `App::run` returns and before `dlss::shutdown` / process exit,
+/// so no worker thread can call Vulkan or drop `wgpu` pipelines/devices while Linux runs
+/// GPU driver library destructors.
+pub fn nvf_stop_pipeline_pools() {
+    NVF_PIPELINES_STOPPING.store(true, core::sync::atomic::Ordering::Release);
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "macos"),
+        feature = "multi_threaded"
+    ))]
+    {
+        let list_pool = NVF_LIST_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_and_stop();
+        let compile_pool = NVF_COMPILE_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_and_stop();
+        // Drop outside the mutexes: `TaskPool::drop` closes the executor and joins every
+        // worker thread. List pool first so any compile-pool task waiting on a list-pool
+        // `Slot::Building` entry wakes cleanly before the compile pool joins.
+        drop(list_pool);
+        drop(compile_pool);
+    }
+    NVF_ACTIVE_PIPELINE_TASKS.wait_empty();
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "macos"),
+    feature = "multi_threaded"
+))]
+fn create_pipeline_task(
+    task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
+    sync: bool,
+) -> CachedPipelineState {
+    if sync {
+        let _gate = RENDER_DEVICE_API_GATE
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        return match bevy_tasks::block_on(task) {
+            Ok(pipeline) => CachedPipelineState::Ok(pipeline),
+            Err(err) => CachedPipelineState::Err(err),
+        };
+    }
+
+    if nvf_pipelines_stopping() {
+        let _gate = RENDER_DEVICE_API_GATE
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(task);
+        return CachedPipelineState::Err(ShaderCacheError::ShaderImportNotYetAvailable);
+    }
+
+    // NVForever Streamline & teardown integration: keep the gate inside the task, drop the
+    // future's captured GPU handles inside the gate, and keep `_active` alive until either
+    // the render thread takes the pipeline or `PipelineTaskOutput::drop` destroys it.
+    let active = NVF_ACTIVE_PIPELINE_TASKS.enter();
+    let mut payload = GuardedPayload {
+        inner: Some(task),
+        _active: Some(active),
+    };
+    let task = async move {
+        let mut active = payload._active.take();
+        let _gate = RENDER_DEVICE_API_GATE
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let out = match payload.inner.take() {
+            Some(inner) if !nvf_pipelines_stopping() => bevy_tasks::block_on(inner),
+            other => {
+                drop(other);
+                Err(ShaderCacheError::ShaderImportNotYetAvailable)
+            }
+        };
+        drop(_gate);
+        PipelineTaskOutput::new(out, active.take())
+    };
+    {
+        let mut slot = NVF_COMPILE_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pool) = ensure_compile_pool(&mut slot) {
+            return CachedPipelineState::Creating(pool.spawn(task));
+        }
+    }
+    CachedPipelineState::Creating(bevy_tasks::AsyncComputeTaskPool::get().spawn(task))
 }
 
 /// NVForever compile pool: its threads for `NVF_PIPELINE_THREADS` and the logical cores.
@@ -1725,39 +2046,6 @@ fn nvf_compile_threads(setting: Option<&str>, cores: usize) -> usize {
         Some(n) => n.min(64),
         None => (cores / 4).clamp(2, 8),
     }
-}
-
-/// NVForever pipeline list: the pool that builds the list's pipelines, half the compile
-/// pool's default threads (at least one), apart from it so the game's own pipelines never
-/// queue behind the list's (`nvf_manifest.rs`).
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
-fn nvf_list_pool() -> Option<&'static bevy_tasks::TaskPool> {
-    static POOL: std::sync::OnceLock<bevy_tasks::TaskPool> = std::sync::OnceLock::new();
-    // `NVF_PIPELINE_THREADS=0` is upstream's path: no pool of the list's either (its builds
-    // would otherwise make the game's tasks wait for them on the async compute pool).
-    nvf_compile_pool()?;
-    Some(POOL.get_or_init(|| {
-        let cores = std::thread::available_parallelism().map_or(4, usize::from);
-        let threads = (nvf_compile_threads(None, cores) / 2).max(1);
-        bevy_log::info!("pipeline list pool: {threads} threads");
-        bevy_tasks::TaskPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name("Pipeline List Pool".into())
-            .build()
-    }))
-}
-
-#[cfg(not(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-)))]
-fn nvf_list_pool() -> Option<&'static bevy_tasks::TaskPool> {
-    None
 }
 
 #[cfg(any(
@@ -1778,11 +2066,15 @@ fn create_pipeline_task(
     }
 }
 
-// NVForever Streamline integration: no GPU or scheduler timing needed to check teardown.
+// NVForever Streamline & teardown integration: no GPU or scheduler timing needed to check teardown.
 #[cfg(test)]
 mod task_output_tests {
-    use super::{nvf_compile_threads, PipelineTaskOutput, RENDER_DEVICE_API_GATE};
+    use super::{
+        nvf_compile_threads, ActivePipelineTasks, GuardedPayload, PipelineTaskOutput,
+        RENDER_DEVICE_API_GATE,
+    };
     use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     struct DropProbe<'a>(&'a AtomicBool);
 
@@ -1796,9 +2088,95 @@ mod task_output_tests {
     #[test]
     fn discarded_task_output_is_destroyed_under_the_gate() {
         let destroyed = AtomicBool::new(false);
-        drop(PipelineTaskOutput(Some(DropProbe(&destroyed))));
+        drop(PipelineTaskOutput::new(DropProbe(&destroyed), None));
         assert!(destroyed.load(Ordering::Relaxed));
         assert!(RENDER_DEVICE_API_GATE.try_write().is_ok());
+    }
+
+    #[test]
+    fn guarded_payload_drops_inner_under_gate_before_active_wait_unblocks() {
+        static TASKS: ActivePipelineTasks = ActivePipelineTasks::new();
+        struct RunOnDrop<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for RunOnDrop<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.0.take() {
+                    f();
+                }
+            }
+        }
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let d = destroyed.clone();
+        let payload = GuardedPayload {
+            inner: Some(RunOnDrop(Some(move || {
+                assert!(RENDER_DEVICE_API_GATE.try_write().is_err());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                d.store(true, Ordering::Release);
+            }))),
+            _active: Some(TASKS.enter()),
+        };
+        let t = std::thread::spawn(move || drop(payload));
+        TASKS.wait_empty();
+        assert!(
+            destroyed.load(Ordering::Acquire),
+            "wait_empty returned before GuardedPayload finished dropping inner"
+        );
+        t.join().unwrap();
+        assert!(RENDER_DEVICE_API_GATE.try_write().is_ok());
+    }
+
+    #[test]
+    fn discarded_task_output_holds_active_guard_until_after_value_drop() {
+        static TASKS: ActivePipelineTasks = ActivePipelineTasks::new();
+        struct CheckOnDrop(Arc<AtomicBool>);
+        impl Drop for CheckOnDrop {
+            fn drop(&mut self) {
+                assert!(RENDER_DEVICE_API_GATE.try_write().is_err());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let destroyed = Arc::new(AtomicBool::new(false));
+        let output = PipelineTaskOutput::new(CheckOnDrop(destroyed.clone()), Some(TASKS.enter()));
+        let t = std::thread::spawn(move || drop(output));
+        TASKS.wait_empty();
+        assert!(
+            destroyed.load(Ordering::Acquire),
+            "wait_empty returned before cancelled PipelineTaskOutput finished dropping its value"
+        );
+        t.join().unwrap();
+    }
+
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(target_os = "macos"),
+        feature = "multi_threaded"
+    ))]
+    #[test]
+    fn pool_slot_take_and_stop_joins_running_workers() {
+        use super::PoolSlot;
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let finished = Arc::new(AtomicBool::new(false));
+        let start_bg = started.clone();
+        let flag = finished.clone();
+        let mut slot = PoolSlot::Running(
+            bevy_tasks::TaskPoolBuilder::new()
+                .num_threads(1)
+                .thread_name("test-pool-stop".into())
+                .build(),
+        );
+        if let PoolSlot::Running(pool) = &slot {
+            pool.spawn(async move {
+                start_bg.wait();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                flag.store(true, Ordering::Release);
+            })
+            .detach();
+        }
+        started.wait();
+        let pool = slot.take_and_stop();
+        assert!(matches!(slot, PoolSlot::Stopped));
+        drop(pool);
+        assert!(finished.load(Ordering::Acquire));
     }
 
     // NVForever compile pool.

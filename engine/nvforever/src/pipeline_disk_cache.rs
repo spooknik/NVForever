@@ -98,8 +98,22 @@ use bevy::shader::nvf_composed::ComposedStore;
 use bevy::tasks::IoTaskPool;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Instant;
+
+/// The dedicated background save thread while a save is running (or finished and awaiting
+/// join before the next save or process teardown).
+static SAVE_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// Wait for any in-flight pipeline cache save thread to finish and drop its GPU handles
+/// (`wgpu::PipelineCache`, `Arc<PipelineManifest>`) before `dlss::shutdown` and process exit.
+pub fn stop() {
+    let handle = SAVE_THREAD.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+}
 
 /// How long every pipeline must have been ready before a save.
 pub const QUIET_SECS: f64 = 2.0;
@@ -473,7 +487,10 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
     let quiet_since = *disk.quiet_since.get_or_insert(now);
     let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
     let asked = gate.asked();
-    if disk.writing.load(Relaxed) || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
+    if bevy::render::render_resource::nvf_pipelines_stopping()
+        || disk.writing.load(Relaxed)
+        || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save)
+    {
         return;
     }
     disk.saved_asked = asked;
@@ -502,14 +519,20 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
     let spawned = std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(move || {
         // Cleared however the task ends, a panic included: else no save would run again.
         let _writing = ClearOnDrop(writing);
-        // `get_data` is a driver call: not while the device is being switched (the gate
-        // bevy_render's compile tasks hold for the same reason).
-        let data = driver.and_then(|(cache, file)| {
+        // `get_data` is a driver call, and dropping `wgpu::PipelineCache` can destroy a
+        // Vulkan handle: keep both inside the device API gate.
+        let data = {
             let _gate = bevy::render::render_resource::RENDER_DEVICE_API_GATE
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.get_data().map(|d| (d, file))
-        });
+                .unwrap_or_else(PoisonError::into_inner);
+            let out = if bevy::render::render_resource::nvf_pipelines_stopping() {
+                None
+            } else {
+                driver.as_ref().and_then(|(cache, file)| cache.get_data().map(|d| (d, file.clone())))
+            };
+            drop(driver);
+            out
+        };
         if let Some((data, file)) = data {
             save_driver(&data, &file, &driver_saved, asked);
         }
@@ -531,12 +554,28 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
             }
         }
         if let Some((list, file)) = list {
-            save_list(&list, &file, at_screen_end);
+            if !bevy::render::render_resource::nvf_pipelines_stopping() {
+                save_list(&list, &file, at_screen_end);
+            }
+            // If this thread holds the last `Arc<PipelineManifest>`, dropping its prebuilt
+            // pipelines touches the driver: keep that drop under the gate too.
+            let _gate = bevy::render::render_resource::RENDER_DEVICE_API_GATE
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(list);
         }
     });
-    if let Err(e) = spawned {
-        disk.writing.store(false, Relaxed);
-        warn!("pipeline cache: could not start save thread: {e}");
+    match spawned {
+        Ok(handle) => {
+            let prev = SAVE_THREAD.lock().unwrap_or_else(PoisonError::into_inner).replace(handle);
+            if let Some(prev) = prev {
+                let _ = prev.join();
+            }
+        }
+        Err(e) => {
+            disk.writing.store(false, Relaxed);
+            warn!("pipeline cache: could not start save thread: {e}");
+        }
     }
 }
 
@@ -809,5 +848,22 @@ mod tests {
         assert!(!composed_save_due(true, COMPOSED_NEW_BATCH - 1, Some(10.0)));
         assert!(composed_save_due(true, 0, Some(COMPOSED_MIN_GAP_SECS)));
         assert!(composed_save_due(true, COMPOSED_NEW_BATCH, Some(10.0)));
+    }
+
+    #[test]
+    fn stop_is_a_noop_when_idle_and_joins_an_active_save_thread() {
+        stop();
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let prev = SAVE_THREAD.lock().unwrap_or_else(PoisonError::into_inner).replace(handle);
+        if let Some(prev) = prev {
+            let _ = prev.join();
+        }
+        stop();
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
     }
 }
