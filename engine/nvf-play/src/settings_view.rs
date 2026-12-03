@@ -319,6 +319,7 @@ pub enum RailItem {
     Search,
     Changed,
     Tab(&'static str),
+    EditPreset,
     Defaults,
     Back,
 }
@@ -330,6 +331,7 @@ impl RailItem {
             RailItem::Search => SEARCH,
             RailItem::Changed => CHANGED,
             RailItem::Tab(t) => t,
+            RailItem::EditPreset => "Edit Preset",
             RailItem::Defaults => "Defaults",
             RailItem::Back => "Back",
         }

@@ -889,6 +889,8 @@ enum PauseButton {
     ScrollTrack,
     /// The settings page's Defaults.
     Defaults,
+    /// Open the live visual preset editor overlay over the world (Graphics tab only).
+    EditPreset,
     /// From the settings or load page back to the first page.
     Back,
     /// A choice of the quit question (its index in [`CONFIRM`]).
@@ -1935,6 +1937,7 @@ impl Plugin for PausePlugin {
         );
         app.init_resource::<MenuFont>();
         app.init_resource::<SettingsMenuScale>();
+        app.init_resource::<PresetEditorBridge>();
         #[cfg(target_os = "android")]
         add_choice_list(
             app,
@@ -2283,12 +2286,15 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
                 Page::Load { selected } => load_page(root, d, look, list, selected, glyphs),
                 Page::Mods => {}
             }
-            // Back (and Defaults) at the bottom right.
+            // Back (and Defaults, plus Edit Preset on Graphics in-world) at the bottom right.
             if d.page != Page::Main && !d.mod_window {
                 let on = |item| matches!(d.page, Page::Settings { .. }) && d.focus == SettingsFocus::Rail(item);
                 right_entry(root, &f.title, &back_label(), from_right(RIGHT, back_top(), 200.0, ITEM), 200.0, Shade::Bright, on(RailItem::Back), PauseButton::Back, glyphs);
                 if matches!(d.page, Page::Settings { .. }) {
                     right_entry(root, &f.title, tr("Defaults"), from_right(RIGHT, back_top() - ITEM, 200.0, ITEM), 200.0, Shade::Bright, on(RailItem::Defaults), PauseButton::Defaults, glyphs);
+                    if d.scope == SettingsScope::Tab("Graphics") && !d.under_main {
+                        right_entry(root, &f.title, tr("Edit Preset"), from_right(RIGHT + 220.0, back_top(), 220.0, ITEM), 220.0, Shade::Bright, on(RailItem::EditPreset), PauseButton::EditPreset, glyphs);
+                    }
                 }
             }
             // Under the column's last entry, after an empty line: "Report a Bug" (over a
@@ -2772,7 +2778,7 @@ fn list_row(r: &mut ChildSpawnerCommands, look: &PauseLook, parts: &RowParts, i:
 /// page lists bright, the others dim, the box round the line the keys are on (F6)
 /// [design: #1953]. Defaults and Back keep their place at the bottom right.
 fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
-    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).collect();
+    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| !matches!(r, RailItem::EditPreset | RailItem::Defaults | RailItem::Back)).collect();
     let count = lines.len().max(1) as f32;
     let avail_bottom = back_top() - ITEM - 10.0;
     let (rail_top, rail_step) = if OPTIONS_TOP + count * ITEM <= avail_bottom {
@@ -2843,7 +2849,7 @@ fn note_fit(lines: usize, top: f32) -> usize {
 
 /// The rail's width: its widest line's, translated ([`rail_column`]).
 fn rail_width(f: &Faces, rail: &[RailItem], controller: bool) -> f32 {
-    rail.iter().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).map(|r| SUB_WIDTH.max(f.title.font.width(rail_label(*r, controller)) + 20.0)).fold(SUB_WIDTH, f32::max)
+    rail.iter().filter(|r| !matches!(r, RailItem::EditPreset | RailItem::Defaults | RailItem::Back)).map(|r| SUB_WIDTH.max(f.title.font.width(rail_label(*r, controller)) + 20.0)).fold(SUB_WIDTH, f32::max)
 }
 
 /// A rail line's words, translated: Search says "Keyboard search" while a controller works
@@ -3316,6 +3322,15 @@ fn queue_manual_save(menu: &mut SaveMenu, name: String, overwrite: bool) {
     }
 }
 
+/// Bridge between `nvf-play`'s pause/settings UI and `nvforever::preset_editor` [design]:
+/// `open` tells `pause::open` that Esc closes the preset editor instead of opening the pause
+/// menu; `requested` asks the editor to open once the pause menu finishes resuming.
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct PresetEditorBridge {
+    pub open: bool,
+    pub requested: bool,
+}
+
 /// A line of the details, kept as text too (tests read it).
 #[derive(Component)]
 struct DetailLine;
@@ -3333,7 +3348,7 @@ fn open(
     mut next: ResMut<NextState<PlayState>>,
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
-    photo: Option<Res<crate::photo_mode::PhotoMode>>,
+    (photo, mut preset_editor): (Option<Res<crate::photo_mode::PhotoMode>>, Option<ResMut<PresetEditorBridge>>),
 ) {
     let keys = keys.snapshot();
     let by_aid = fire(&mut aid.open, time.elapsed_secs());
@@ -3359,13 +3374,16 @@ fn open(
             _ => None,
         };
     }
-    // Esc closes the weapon wheel (`crate::weapon_wheel`), not the game, and photo mode
-    // (`crate::photo_mode`).
-    if (wheel.is_some_and(|w| w.holds_input()) || photo.is_some_and(|p| p.on)) && !by_aid && by_script.is_none() {
+    // Esc closes the weapon wheel (`crate::weapon_wheel`), photo mode (`crate::photo_mode`),
+    // and the live visual preset editor (`PresetEditorBridge`), not the pause menu.
+    if (wheel.is_some_and(|w| w.holds_input()) || photo.is_some_and(|p| p.on) || preset_editor.as_ref().is_some_and(|e| e.open)) && !by_aid && by_script.is_none() {
         return;
     }
     if by_aid {
         info!("test aid NVF_PLAY_TEST_PAUSE: Esc");
+    }
+    if let Some(b) = preset_editor.as_deref_mut() {
+        b.requested = false;
     }
     info!("pause menu: open");
     paused.0 = true;
@@ -4067,7 +4085,7 @@ fn log_inspect(list: &[Setting], view: &PauseView, selected: Option<RowId>, entr
     info!("pause menu: inspect: rows {}", rows.join(","));
     // The words drawn: the rail's, the search's line and the headings' (translated), or
     // the empty list's.
-    let mut words: Vec<String> = rail.iter().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).map(|r| rail_label(*r, controller).to_string()).collect();
+    let mut words: Vec<String> = rail.iter().filter(|r| !matches!(r, RailItem::EditPreset | RailItem::Defaults | RailItem::Back)).map(|r| rail_label(*r, controller).to_string()).collect();
     if view.scope == SettingsScope::Search {
         words.push(format!("{}: {}", tr(SEARCH), view.search.query));
     }
@@ -4122,7 +4140,7 @@ fn choose(
         Option<Res<crate::lobby::CoopSwitch>>,
         Option<Res<crate::settings_view::HiddenRows>>,
     ),
-    (meters, pointed, mut tab_store, tweaks, mut report, mut capture, mut touch, mut photo_ask, import_context): (
+    (meters, pointed, mut tab_store, tweaks, mut report, mut capture, mut touch, mut photo_ask, mut preset_editor, import_context): (
         Query<(&PauseButton, &RelativeCursorPosition)>,
         Query<(&PointerState, &PauseButton)>,
         Option<ResMut<SettingsTabStore>>,
@@ -4131,6 +4149,7 @@ fn choose(
         Option<ResMut<crate::pad::capture::PadCapture>>,
         touch::Input,
         Option<ResMut<crate::photo_mode::PhotoRequest>>,
+        Option<ResMut<PresetEditorBridge>>,
         fos_import::Inputs,
     ),
 ) {
@@ -4728,6 +4747,9 @@ fn choose(
     if act("defaults") && matches!(*page, Page::Settings { .. }) {
         clicked = Some(PauseButton::Defaults);
     }
+    if act("edit-preset") && matches!(*page, Page::Settings { .. }) && !under_main {
+        clicked = Some(PauseButton::EditPreset);
+    }
     // The keep question takes every key and click until it is answered.
     if pending.is_some() {
         let answer = match clicked {
@@ -4881,6 +4903,16 @@ fn choose(
             clicked = None;
         }
         Some(PauseButton::Defaults) if matches!(*page, Page::Settings { .. }) => defaults(&view, layout, list, &mut commands, &mut sounds),
+        Some(PauseButton::EditPreset) if matches!(*page, Page::Settings { .. }) && !under_main => {
+            if let Some(bridge) = preset_editor.as_mut() {
+                info!("pause menu: visual preset editor");
+                bridge.requested = true;
+                sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
+                if !resume.pending() {
+                    commands.queue(request_resume);
+                }
+            }
+        }
         _ => {}
     }
     let no_keys = ButtonInput::<KeyCode>::default();
@@ -5194,7 +5226,12 @@ fn choose(
                 _ => match view.focus {
                     SettingsFocus::Rail(item) => {
                         // A controller's keys pass over Search: it is typed [design: #1953].
-                        let items: Vec<RailItem> = sv::rail(layout).into_iter().filter(|r| !(controller && *r == RailItem::Search)).collect();
+                        let mut items: Vec<RailItem> = sv::rail(layout).into_iter().filter(|r| !(controller && *r == RailItem::Search)).collect();
+                        if view.scope == SettingsScope::Tab("Graphics") && !under_main {
+                            if let Some(pos) = items.iter().position(|r| *r == RailItem::Defaults) {
+                                items.insert(pos, RailItem::EditPreset);
+                            }
+                        }
                         let at = items.iter().position(|r| *r == item).unwrap_or(0);
                         let step = if pressed.any(up.iter().copied()) || act("up") {
                             -1
@@ -5243,6 +5280,17 @@ fn choose(
                     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
                 }
                 Some(RailItem::Changed) => to_scope = Some(SettingsScope::Changed),
+                Some(RailItem::EditPreset) if !under_main => {
+                    if let Some(bridge) = preset_editor.as_mut() {
+                        info!("pause menu: visual preset editor");
+                        bridge.requested = true;
+                        sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
+                        if !resume.pending() {
+                            commands.queue(request_resume);
+                        }
+                    }
+                }
+                Some(RailItem::EditPreset) => {}
                 Some(RailItem::Defaults) => defaults(&view, layout, list, &mut commands, &mut sounds),
                 // Back with the search open closes it, as Esc; only then does it leave.
                 Some(RailItem::Back) if view.scope == SettingsScope::Search => {

@@ -151,6 +151,8 @@ mod light_shadows;
 mod lights;
 mod photo_lights;
 mod physical_ibl;
+mod lut;
+mod preset_editor;
 mod tone_presets;
 mod limbs;
 mod lips;
@@ -2319,7 +2321,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Physical lighting's image-based light from the sky (graphics-enhanced.md §3.25); idle
     // without the row.
     .add_plugins(physical_ibl::PhysicalIblPlugin)
-    .add_plugins(tone_presets::TonePresetsPlugin)
+    .add_plugins((tone_presets::TonePresetsPlugin, lut::PresetLutPlugin))
     .add_plugins(sun_visibility::SunVisibilityPlugin)
     // The ambient occlusion's shader for the lighting (imported only under its def).
     .add_plugins(ssao_lighting::SsaoLightingPlugin)
@@ -2612,6 +2614,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(poker_view::PokerViewPlugin);
         // The Caravan table in 3D (caravan_view.rs).
         app.add_plugins(caravan_view::CaravanViewPlugin);
+        // Live in-game visual preset editor overlay (preset_editor.rs): depends on PlayPlugin's
+        // PlayState, PresetEditorBridge, Bindings, and test-aid clock.
+        app.add_plugins(preset_editor::PresetEditorPlugin);
     }
     if let Some(a) = actor_world {
         if let Some(c) = creator_data.take() {

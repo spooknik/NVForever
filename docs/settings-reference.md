@@ -1476,10 +1476,13 @@ below cover them all.
   (docs/design/tonemapping-presets.md has the format). Applies tonemapping curve (under
   Physical lighting), colour grading, bloom/halation scaling, post effects (sharpening,
   warmth, vignette, film grain), time-of-day and interior/exterior lighting multipliers,
-  eye-adaptation bias/speed, and atmosphere scaling live without a restart. Editing an
-  active preset file on disk reloads it live; Toggle Visual Preset (Controls > Additional
-  Features) compares it against Default. Kept by name in `NVForever.ini`; a missing name
-  falls back to Default. HDR calibration stays the display's own.
+  eye-adaptation bias/speed, atmosphere scaling, and optional `.cube` 3D LUTs live
+  without a restart. Use **Edit Preset** on the Graphics tab (or the unbound **Visual
+  Preset Editor** control under Controls > Additional Features) to tune, duplicate, save,
+  import, or export presets live over the game. Editing an active preset file on disk
+  reloads it live; Toggle Visual Preset (Controls > Additional Features) compares it
+  against Default. Kept by name in `NVForever.ini`; a missing name falls back to Default.
+  HDR calibration stays the display's own.
 - Command-line switches: none
 - More: docs/design/tonemapping-presets.md (#4690)
 

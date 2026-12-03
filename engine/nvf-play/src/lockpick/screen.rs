@@ -127,7 +127,7 @@ pub struct Kit {
 }
 
 impl Kit {
-    pub(crate) fn load(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
+    pub fn load(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
         Kit {
             font: face(FONT, plain_font(36.0, 15.0), data, images, bc),
             title: face(TITLE_FONT, plain_font(38.0, 16.0), data, images, bc),
@@ -215,11 +215,11 @@ pub fn draw(
 }
 
 pub struct Ctx<'a> {
-    pub(crate) kit: &'a mut Kit,
-    pub(crate) data: Option<&'a GameData>,
-    pub(crate) images: &'a mut Assets<Image>,
-    pub(crate) bc: bool,
-    pub(crate) glyphs: &'a crate::pad::PadGlyphs,
+    pub kit: &'a mut Kit,
+    pub data: Option<&'a GameData>,
+    pub images: &'a mut Assets<Image>,
+    pub bc: bool,
+    pub glyphs: &'a crate::pad::PadGlyphs,
 }
 
 impl Ctx<'_> {

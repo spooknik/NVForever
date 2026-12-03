@@ -103,6 +103,15 @@ impl PresetCurve {
         }
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::TonyMcMapface => "Tony McMapface",
+            Self::AgX => "AgX",
+            Self::BlenderFilmic => "Blender Filmic",
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         match text.trim().to_ascii_lowercase().as_str() {
             "default" => Ok(Self::Default),
@@ -567,6 +576,45 @@ impl AtmospherePreset {
     }
 }
 
+/// Optional 3D LUT grading (`[lut]`) applied by `lut.rs` (`lut.wesl`) after tonemapping
+/// and before `ImageSpaceGrade` [design]. `file: None` or `strength == 0.0` is an exact no-op.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LutPreset {
+    /// Relative `.cube` path inside `<NVForever home>\Tonemapping\` (validated against
+    /// absolute paths and `..` traversal).
+    pub file: Option<String>,
+    /// Blend strength in `0..=1` (`0` off, `1` full LUT; defaults to `1.0` when `file` is set).
+    pub strength: f32,
+}
+
+impl Default for LutPreset {
+    fn default() -> Self {
+        Self { file: None, strength: 1.0 }
+    }
+}
+
+impl LutPreset {
+    fn from_toml_table(table: &toml::Table) -> Result<Self, String> {
+        let file = match table.get("file") {
+            None => None,
+            Some(toml::Value::String(s)) if s.trim().is_empty() => None,
+            Some(toml::Value::String(s)) => Some(crate::lut::validate_lut_rel_path(s)?),
+            Some(_) => return Err("lut.file is not text".into()),
+        };
+        let strength = parse_clamped_f32(table.get("strength"), "lut.strength", 1.0, (0.0, 1.0))?;
+        Ok(Self { file, strength })
+    }
+
+    fn append_toml(&self, out: &mut String) {
+        let Some(file) = &self.file else { return };
+        let v = toml::Value::String(file.clone());
+        out.push_str(&format!("\n[lut]\nfile = {v}\n"));
+        if self.strength != 1.0 {
+            out.push_str(&format!("strength = {:?}\n", self.strength));
+        }
+    }
+}
+
 fn parse_clamped_f32(value: Option<&toml::Value>, label: &str, default: f32, (lo, hi): (f32, f32)) -> Result<f32, String> {
     match value {
         None => Ok(default),
@@ -643,11 +691,13 @@ pub struct TonePreset {
     pub adaptation: AdaptationPreset,
     /// Optional fog, haze, sky saturation, and light-shaft multipliers (`[atmosphere]`).
     pub atmosphere: AtmospherePreset,
+    /// Optional `.cube` 3D LUT file and blend strength (`[lut]`).
+    pub lut: LutPreset,
 }
 
 impl TonePreset {
     /// The built-in Default preset: no change to curve, grading, bloom, post, lighting,
-    /// adaptation, or atmosphere.
+    /// adaptation, atmosphere, or LUT.
     pub fn default_preset() -> Self {
         Self {
             name: DEFAULT_NAME.into(),
@@ -668,6 +718,7 @@ impl TonePreset {
             lighting: LightingPreset::default(),
             adaptation: AdaptationPreset::default(),
             atmosphere: AtmospherePreset::default(),
+            lut: LutPreset::default(),
         }
     }
 
@@ -815,6 +866,11 @@ impl TonePreset {
             Some(toml::Value::Table(t)) => AtmospherePreset::from_toml_table(t)?,
             Some(_) => return Err("atmosphere is not a table".into()),
         };
+        let lut = match table.get("lut") {
+            None => LutPreset::default(),
+            Some(toml::Value::Table(t)) => LutPreset::from_toml_table(t)?,
+            Some(_) => return Err("lut is not a table".into()),
+        };
         Ok(Self {
             name,
             author,
@@ -834,6 +890,7 @@ impl TonePreset {
             lighting,
             adaptation,
             atmosphere,
+            lut,
         })
     }
 
@@ -877,6 +934,7 @@ impl TonePreset {
         self.lighting.append_toml(&mut out);
         self.adaptation.append_toml(&mut out);
         self.atmosphere.append_toml(&mut out);
+        self.lut.append_toml(&mut out);
         out
     }
 
@@ -914,6 +972,9 @@ impl TonePreset {
                 "atmo fog x{:.2} haze x{:.2} sky-sat x{:.2} shafts x{:.2}",
                 self.atmosphere.fog_density, self.atmosphere.haze, self.atmosphere.sky_saturation, self.atmosphere.shafts
             ));
+        }
+        if let Some(file) = &self.lut.file {
+            parts.push(format!("lut {file} {:.0}%", self.lut.strength * 100.0));
         }
         format!("{} ({})", self.name, parts.join(", "))
     }
@@ -996,7 +1057,8 @@ pub enum ReloadOutcome {
     Failed { path: PathBuf, error: String },
 }
 
-/// The presets this run knows, the active one, and session-only A/B bypass state.
+/// The presets this run knows, the active one, session-only A/B bypass state, and optional
+/// live-editor unsaved draft override.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct TonePresets {
     /// The file presets (built-in presets are not among them).
@@ -1008,11 +1070,14 @@ pub struct TonePresets {
     pub bypassed: bool,
     /// Disk paths and file stamps keyed by lowercased preset name for live reload.
     pub sources: HashMap<String, PresetSource>,
+    /// Unsaved in-game editor working copy applied live over [`Self::active`] until saved
+    /// or cancelled (`preset_editor.rs`).
+    pub draft: Option<TonePreset>,
 }
 
 impl Default for TonePresets {
     fn default() -> Self {
-        Self { presets: Vec::new(), active: DEFAULT_NAME.into(), bypassed: false, sources: HashMap::new() }
+        Self { presets: Vec::new(), active: DEFAULT_NAME.into(), bypassed: false, sources: HashMap::new(), draft: None }
     }
 }
 
@@ -1040,23 +1105,30 @@ impl TonePresets {
         self.presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)).cloned()
     }
 
-    /// The selected preset (Default when its name is gone). Ignores [`Self::bypassed`].
+    /// The selected preset (Default when its name is gone). Ignores [`Self::bypassed`] and
+    /// [`Self::draft`].
     pub fn active_preset(&self) -> TonePreset {
         self.find(&self.active).unwrap_or_else(TonePreset::default_preset)
     }
 
+    /// The working preset currently being viewed or edited (returns [`Self::draft`] when the
+    /// in-game editor has unsaved changes, otherwise [`Self::active_preset`]).
+    pub fn working_preset(&self) -> TonePreset {
+        self.draft.clone().unwrap_or_else(|| self.active_preset())
+    }
+
     /// The preset applied to rendering this frame: `Default` while [`Self::bypassed`] is true,
-    /// otherwise [`Self::active_preset`].
+    /// otherwise [`Self::working_preset`].
     pub fn effective_preset(&self) -> TonePreset {
         if self.bypassed {
             TonePreset::default_preset()
         } else {
-            self.active_preset()
+            self.working_preset()
         }
     }
 
     /// The preset applied to the main world camera: `Default` while inside the character
-    /// creator studio (`in_studio`) or bypassed, otherwise [`Self::active_preset`].
+    /// creator studio (`in_studio`) or bypassed, otherwise [`Self::working_preset`].
     pub fn effective_for_scene(&self, in_studio: bool) -> TonePreset {
         if in_studio {
             TonePreset::default_preset()
@@ -1066,13 +1138,21 @@ impl TonePresets {
     }
 
     /// Zero-allocation per-frame rendering multipliers for the main world view: exact defaults
-    /// when `in_studio`, bypassed, `Default`, or `AgX Neutral`.
+    /// when `in_studio`, bypassed, `Default`, or `AgX Neutral` (unless a live editor draft is active).
     pub fn effective_values(&self, in_studio: bool) -> SceneVisualValues {
-        if in_studio
-            || self.bypassed
-            || self.active.eq_ignore_ascii_case(DEFAULT_NAME)
-            || self.active.eq_ignore_ascii_case(AGX_NEUTRAL_NAME)
-        {
+        if in_studio || self.bypassed {
+            return SceneVisualValues::default();
+        }
+        if let Some(d) = &self.draft {
+            return SceneVisualValues {
+                bloom: d.bloom,
+                post: d.post,
+                lighting: d.lighting,
+                adaptation: d.adaptation,
+                atmosphere: d.atmosphere,
+            };
+        }
+        if self.active.eq_ignore_ascii_case(DEFAULT_NAME) || self.active.eq_ignore_ascii_case(AGX_NEUTRAL_NAME) {
             return SceneVisualValues::default();
         }
         if self.active.eq_ignore_ascii_case(MOJAVE_FILMIC_NAME) {
@@ -1089,23 +1169,41 @@ impl TonePresets {
         })
     }
 
+    /// Resolve the active `.cube` 3D LUT setting for the main world view (exact default / off
+    /// in studio, when bypassed, or on built-in presets without a live draft).
+    pub fn effective_lut(&self, in_studio: bool) -> LutPreset {
+        if in_studio || self.bypassed {
+            return LutPreset::default();
+        }
+        if let Some(d) = &self.draft {
+            return d.lut.clone();
+        }
+        if TonePreset::is_builtin_name(&self.active) {
+            return LutPreset::default();
+        }
+        self.presets.iter().find(|p| p.name.eq_ignore_ascii_case(&self.active)).map_or_else(LutPreset::default, |p| p.lut.clone())
+    }
+
     /// Resolve time-of-day / interior lighting multipliers for the active preset (returns exact
     /// defaults on `Default`, when bypassed, or inside the character creator studio).
     pub fn effective_lighting(&self, in_studio: bool, interior: bool, sun_elevation_deg: f32) -> LightingSlot {
         self.effective_values(in_studio).lighting.resolve(interior, sun_elevation_deg)
     }
 
-    /// Whether a non-Default preset is active and can be toggled for A/B comparison.
+    /// Whether a non-Default preset (or unsaved editor draft) is active and can be toggled for
+    /// A/B comparison.
     pub fn can_toggle_bypass(&self) -> bool {
-        !self.active_preset().name.eq_ignore_ascii_case(DEFAULT_NAME)
+        self.draft.is_some() || !self.active_preset().name.eq_ignore_ascii_case(DEFAULT_NAME)
     }
 
-    /// Make the preset of this name active and clear any A/B bypass; false: no such preset.
+    /// Make the preset of this name active and clear any A/B bypass or unsaved editor draft;
+    /// false: no such preset.
     pub fn pick(&mut self, name: &str) -> bool {
         match self.find(name) {
             Some(p) => {
                 self.active = p.name;
                 self.bypassed = false;
+                self.draft = None;
                 true
             }
             None => false,
@@ -1122,11 +1220,149 @@ impl TonePresets {
         Some((&self.active, self.bypassed))
     }
 
+    /// Generate a unique user preset display name (case-insensitive) that never collides with
+    /// any built-in or loaded file preset.
+    pub fn unique_user_name(&self, base: &str) -> String {
+        let trimmed = base.trim();
+        let stem = if trimmed.is_empty() { "Custom Preset" } else { trimmed };
+        let taken = |cand: &str| {
+            TonePreset::is_builtin_name(cand) || self.presets.iter().any(|p| p.name.eq_ignore_ascii_case(cand))
+        };
+        if !taken(stem) {
+            return stem.to_string();
+        }
+        for n in 2..=999 {
+            let cand = format!("{stem} {n}");
+            if !taken(&cand) {
+                return cand;
+            }
+        }
+        format!("{stem} Copy")
+    }
+
+    /// Save `preset` into `dir` (`<home>\Tonemapping\`) via atomic temp-file rename, updating
+    /// in-memory state and disk provenance without triggering a redundant live reload.
+    /// If `preset.name` is a built-in name, saves as a new unique user preset (`<name> Custom`).
+    pub fn save_preset_to_dir(&mut self, dir: &Path, mut preset: TonePreset) -> Result<(String, PathBuf), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        let overwrite_path = if TonePreset::is_builtin_name(&preset.name) {
+            preset.name = self.unique_user_name(&format!("{} Custom", preset.name));
+            None
+        } else {
+            self.sources.get(&preset.name.to_ascii_lowercase()).map(|s| s.path.clone())
+        };
+        let path = match overwrite_path {
+            Some(existing) => existing,
+            None => unique_preset_file_path(dir, &preset.name),
+        };
+        write_atomic(&path, &preset.to_toml())?;
+        let stamp = file_stamp(&path);
+        let key = preset.name.to_ascii_lowercase();
+        let saved_name = preset.name.clone();
+        if let Some(slot) = self.presets.iter_mut().find(|p| p.name.eq_ignore_ascii_case(&saved_name)) {
+            *slot = preset;
+        } else {
+            self.presets.push(preset);
+            self.presets.sort_by_key(|p| p.name.to_ascii_lowercase());
+        }
+        self.sources.insert(key, PresetSource { path: path.clone(), stamp });
+        self.active = saved_name.clone();
+        self.draft = None;
+        self.bypassed = false;
+        Ok((saved_name, path))
+    }
+
+    /// Duplicate the active (or live-edited draft) preset into a new user preset file in `dir`
+    /// and make the new copy active.
+    pub fn duplicate_active_to_dir(&mut self, dir: &Path) -> Result<(String, PathBuf), String> {
+        let mut copy = self.working_preset();
+        copy.name = self.unique_user_name(&format!("{} Copy", copy.name));
+        self.save_preset_to_dir(dir, copy)
+    }
+
+    /// Import a shareable `.toml` preset from `src_path` into `dir` (`<home>\Tonemapping\`),
+    /// validating it via [`TonePreset::from_toml`], disambiguating any colliding preset name,
+    /// copying a sibling `.cube` LUT when present (disambiguating its filename if a different
+    /// file already exists at the destination), and activating the imported preset.
+    pub fn import_preset_from_file(&mut self, dir: &Path, src_path: &Path) -> Result<(String, PathBuf), String> {
+        let text = std::fs::read_to_string(src_path).map_err(|e| format!("could not read {}: {e}", src_path.display()))?;
+        let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported Preset");
+        let mut preset = TonePreset::from_toml(&text, stem)?;
+        if self.presets.iter().any(|p| p.name.eq_ignore_ascii_case(&preset.name)) {
+            preset.name = self.unique_user_name(&preset.name);
+        }
+        if let Some(rel) = preset.lut.file.clone() {
+            if let Some(src_dir) = src_path.parent() {
+                let src_lut = src_dir.join(&rel);
+                if src_lut.is_file() {
+                    // Validate the .cube file before copying it into the Tonemapping folder.
+                    crate::lut::read_cube_under(src_dir, &rel)?;
+                    let src_bytes = std::fs::read(&src_lut).map_err(|e| format!("could not read LUT {rel}: {e}"))?;
+                    let mut final_rel = rel.clone();
+                    let mut dst_lut = dir.join(&final_rel);
+                    if dst_lut.exists() {
+                        let same = std::fs::read(&dst_lut).ok().as_deref() == Some(src_bytes.as_slice());
+                        if !same {
+                            final_rel = unique_lut_rel_path(dir, &rel);
+                            dst_lut = dir.join(&final_rel);
+                        }
+                    }
+                    if !dst_lut.exists() {
+                        if let Some(parent) = dst_lut.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| format!("could not create LUT dir: {e}"))?;
+                        }
+                        std::fs::write(&dst_lut, &src_bytes).map_err(|e| format!("could not copy LUT {final_rel}: {e}"))?;
+                    }
+                    preset.lut.file = Some(final_rel);
+                }
+            }
+        }
+        self.save_preset_to_dir(dir, preset)
+    }
+
+    /// Export the active (or live-edited draft) preset to `dest_path` as a standalone `.toml`
+    /// file. If a `.cube` LUT is referenced and exists under `lut_base_dir`, copies it beside
+    /// `dest_path` at the matching relative path; if the referenced LUT is missing, reports it
+    /// in [`ExportOutcome::lut_missing`].
+    pub fn export_active_to_file(&self, dest_path: &Path, lut_base_dir: Option<&Path>) -> Result<ExportOutcome, String> {
+        let mut preset = self.working_preset();
+        if TonePreset::is_builtin_name(&preset.name) {
+            preset.name = format!("{} Export", preset.name);
+        }
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            }
+        }
+        write_atomic(dest_path, &preset.to_toml())?;
+        let mut outcome = ExportOutcome::default();
+        if let Some(rel) = preset.lut.file.as_deref() {
+            if let (Some(base), Some(dst_dir)) = (lut_base_dir, dest_path.parent()) {
+                let src_lut = base.join(rel);
+                if src_lut.is_file() {
+                    let dst_lut = dst_dir.join(rel);
+                    if src_lut != dst_lut {
+                        if let Some(parent) = dst_lut.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| format!("could not create LUT export dir: {e}"))?;
+                        }
+                        std::fs::copy(&src_lut, &dst_lut).map_err(|e| format!("could not export LUT {rel}: {e}"))?;
+                    }
+                    outcome.lut_copied = Some(rel.to_string());
+                } else {
+                    outcome.lut_missing = Some(rel.to_string());
+                }
+            } else {
+                outcome.lut_missing = Some(rel.to_string());
+            }
+        }
+        Ok(outcome)
+    }
+
     /// Check the active file preset's metadata and reload it live if it changed on disk.
     /// Keeps the previous working preset active if a save fails to parse or collides with
-    /// another preset's name.
+    /// another preset's name. Pauses while an in-game editor [`Self::draft`] is active.
     pub fn reload_active_from_disk(&mut self) -> ReloadOutcome {
-        if self.bypassed {
+        if self.bypassed || self.draft.is_some() {
             return ReloadOutcome::Unchanged;
         }
         let key = self.active.to_ascii_lowercase();
@@ -1171,6 +1407,79 @@ impl TonePresets {
         }
         ReloadOutcome::Reloaded { name: new_name, path }
     }
+}
+
+/// Result of exporting a visual preset via [`TonePresets::export_active_to_file`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportOutcome {
+    /// Relative `.cube` LUT path copied beside the exported `.toml`, when present.
+    pub lut_copied: Option<String>,
+    /// Relative `.cube` LUT path referenced by the preset but missing on disk.
+    pub lut_missing: Option<String>,
+}
+
+fn unique_lut_rel_path(dir: &Path, rel: &str) -> String {
+    let p = Path::new(rel);
+    let parent = p.parent().and_then(|d| d.to_str()).unwrap_or("");
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("lut");
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("cube");
+    for n in 2..=999 {
+        let name = format!("{stem}-{n}.{ext}");
+        let cand = if parent.is_empty() { name } else { format!("{parent}/{name}") };
+        if !dir.join(&cand).exists() {
+            return cand;
+        }
+    }
+    if parent.is_empty() { format!("{stem}-imported.{ext}") } else { format!("{parent}/{stem}-imported.{ext}") }
+}
+
+/// Convert a preset display name into a safe lowercase ASCII filename stem.
+pub fn slugify_preset_filename(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() { "custom-preset".into() } else { out }
+}
+
+fn unique_preset_file_path(dir: &Path, name: &str) -> PathBuf {
+    let slug = slugify_preset_filename(name);
+    let base = dir.join(format!("{slug}.toml"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 2..=999 {
+        let cand = dir.join(format!("{slug}-{n}.toml"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{slug}-copy.toml"))
+}
+
+/// Write a preset file via a sibling `.toml.tmp` and rename (best-effort atomic replacement;
+/// falls back to a direct write only if rename fails on a locked/restricted target).
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, content).map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
+    if let Err(rename_err) = std::fs::rename(&tmp, path) {
+        std::fs::write(path, content).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("could not write {} ({rename_err}): {e}", path.display())
+        })?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 pub struct TonePresetsPlugin;
@@ -1242,14 +1551,46 @@ pub const TEST_PRESET_NAME: &str = "Smoke Dusk";
 fn seed_test_preset(dir: &Path) {
     let mode = std::env::var("NVF_PLAY_TEST_TONE_PRESET").ok();
     let mode = mode.as_deref().map(str::trim);
-    if !matches!(mode, Some("1" | "2")) {
+    if !matches!(mode, Some("1" | "2" | "3")) {
         return;
     }
     if !explicit_home(std::env::var_os("NVFOREVER_HOME")) {
         warn!("NVF_PLAY_TEST_TONE_PRESET: needs an explicit, non-empty NVFOREVER_HOME; nothing written");
         return;
     }
-    let (preset, filename) = if mode == Some("2") {
+    if mode == Some("3") {
+        let cube = "\
+# Smoke Stage 3 warm 2x2x2 LUT
+TITLE \"Smoke Warm\"
+LUT_3D_SIZE 2
+0.02 0.01 0.00
+1.00 0.02 0.00
+0.02 0.98 0.00
+1.00 0.98 0.02
+0.00 0.02 0.92
+1.00 0.04 0.92
+0.02 0.98 0.92
+1.00 0.99 0.94
+";
+        let cube_path = dir.join("smoke-warm.cube");
+        if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&cube_path, cube)) {
+            warn!("NVF_PLAY_TEST_TONE_PRESET: {}: {e}", cube_path.display());
+            return;
+        }
+    }
+    let (preset, filename) = if mode == Some("3") {
+        (
+            TonePreset {
+                name: "Smoke Stage 3".into(),
+                curve: PresetCurve::AgX,
+                exposure: 0.15,
+                bloom: BloomPreset { intensity: 1.1, threshold: 0.0, halation: 0.15 },
+                lut: LutPreset { file: Some("smoke-warm.cube".into()), strength: 0.75 },
+                ..TonePreset::default_preset()
+            },
+            "smoke-stage3.toml",
+        )
+    } else if mode == Some("2") {
         (
             TonePreset {
                 name: "Smoke Stage 2".into(),
@@ -1330,7 +1671,7 @@ fn watch_active_preset(
     mut messages: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
 ) {
     let cur = state.as_ref();
-    if cur.bypassed || cur.sources.is_empty() || TonePreset::is_builtin_name(&cur.active) {
+    if cur.bypassed || cur.draft.is_some() || cur.sources.is_empty() || TonePreset::is_builtin_name(&cur.active) {
         *elapsed = 0.0;
         return;
     }
@@ -1363,7 +1704,7 @@ fn watch_active_preset(
 /// Lay the effective preset's grading and (when linear-light tonemapping is active) curve on
 /// the world camera when the preset, creator studio state, or camera changes; logged once a
 /// change.
-fn apply_preset(
+pub(crate) fn apply_preset(
     state: Res<TonePresets>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     mut was_studio: Local<bool>,
@@ -1486,6 +1827,7 @@ mod tests {
             },
             adaptation: AdaptationPreset { ev_bias: -0.25, speed: 1.5 },
             atmosphere: AtmospherePreset { fog_density: 1.2, haze: 1.4, sky_saturation: 1.1, shafts: 1.3 },
+            lut: LutPreset::default(),
         };
         assert_eq!(TonePreset::from_toml(&rich.to_toml(), "x").unwrap(), rich);
 
@@ -1775,5 +2117,40 @@ mod tests {
         app.update();
         assert_eq!(*app.world().get::<ColorGrading>(cam).unwrap(), ColorGrading::default());
         assert_eq!(*app.world().get::<Tonemapping>(cam).unwrap(), Tonemapping::TonyMcMapface);
+    }
+
+    #[test]
+    fn lut_section_round_trips_and_rejects_traversal() {
+        let p = TonePreset::from_toml(
+            "format = 1\nname = \"Film LUT\"\n[lut]\nfile = \"luts/mojave.cube\"\nstrength = 0.65\n",
+            "film",
+        )
+        .unwrap();
+        assert_eq!(p.lut.file.as_deref(), Some("luts/mojave.cube"));
+        assert!((p.lut.strength - 0.65).abs() < 1e-6);
+        let round = TonePreset::from_toml(&p.to_toml(), "film").unwrap();
+        assert_eq!(round, p);
+        assert!(p.log_summary(true).contains("lut luts/mojave.cube 65%"));
+
+        // Default strength when omitted with a file is 1.0; out-of-range strength clamps.
+        let full = TonePreset::from_toml("format = 1\nname = \"Full\"\n[lut]\nfile = \"a.cube\"\n", "f").unwrap();
+        assert_eq!(full.lut.strength, 1.0);
+        let clamped = TonePreset::from_toml("format = 1\nname = \"Hi\"\n[lut]\nfile = \"a.cube\"\nstrength = 9.0\n", "f").unwrap();
+        assert_eq!(clamped.lut.strength, 1.0);
+
+        // Path traversal, absolute paths, non-.cube, and malformed tables are rejected.
+        assert!(TonePreset::from_toml("format = 1\nname = \"Bad\"\n[lut]\nfile = \"../escape.cube\"\n", "b").is_err());
+        assert!(TonePreset::from_toml("format = 1\nname = \"Bad\"\n[lut]\nfile = \"C:\\\\a.cube\"\n", "b").is_err());
+        assert!(TonePreset::from_toml("format = 1\nname = \"Bad\"\n[lut]\nfile = \"not.png\"\n", "b").is_err());
+        assert!(TonePreset::from_toml("format = 1\nname = \"Bad\"\nlut = 1\n", "b").is_err());
+
+        // Effective LUT returns default when in studio or bypassed.
+        let mut s = TonePresets::default();
+        s.presets.push(p);
+        assert!(s.pick("Film LUT"));
+        assert_eq!(s.effective_lut(false).file.as_deref(), Some("luts/mojave.cube"));
+        assert!(s.effective_lut(true).file.is_none());
+        assert!(s.toggle_bypass().is_some());
+        assert!(s.effective_lut(false).file.is_none());
     }
 }

@@ -14710,7 +14710,7 @@ env = { NVFOREVER_HOME = "controls-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
 run_seconds = 12
 expect = [
-  { re = 'controls: 150 of 150 line\(s\) read from .*NVForever\.ini, 3 changed: Activate E -> F, Jump Space -> J, Toggle POV F, Middle Mouse -> E, Middle Mouse; input device Keyboard and Mouse', label = "the stored keys are bound at the start (the INI also lists the input device and the controller's buttons)" },
+  { re = 'controls: 152 of 152 line\(s\) read from .*NVForever\.ini, 3 changed: Activate E -> F, Jump Space -> J, Toggle POV F, Middle Mouse -> E, Middle Mouse; input device Keyboard and Mouse', label = "the stored keys are bound at the start (the INI also lists the input device and the controller's buttons)" },
 ]
 
 [[scenario]]
@@ -15352,7 +15352,7 @@ env = { NVFOREVER_HOME = "controller-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
 run_seconds = 12
 expect = [
-  { re = 'controls: 150 of 150 line\(s\) read from .*NVForever\.ini, 4 changed: Input Device Controller, \[Controller\] Jump Y -> RB, \[Controller\] Vats RB -> Y, \[Controller\] Rumble 0; input device Controller', label = "the stored device, buttons and Rumble off are taken at the start" },
+  { re = 'controls: 152 of 152 line\(s\) read from .*NVForever\.ini, 4 changed: Input Device Controller, \[Controller\] Jump Y -> RB, \[Controller\] Vats RB -> Y, \[Controller\] Rumble 0; input device Controller', label = "the stored device, buttons and Rumble off are taken at the start" },
 ]
 
 [[scenario]]
@@ -15426,7 +15426,7 @@ env = { NVFOREVER_HOME = "look-sensitivity-home", NVF_PLAY_TEST_SCRIPT_MENUS = "
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
 run_seconds = 12
 expect = [
-  { re = 'controls: 150 of 150 line\(s\) read from .*NVForever\.ini, 8 changed: Invert Y 1, Mouse Sensitivity 0\.003, Input Device Controller, \[Controller\] Stick Sensitivity 0\.5, Mouse Vertical Sensitivity 0\.8, \[Controller\] Stick Vertical Sensitivity 1\.2, Mouse Aim Sensitivity 0\.6, \[Controller\] Stick Aim Sensitivity 1\.5; input device Controller', label = "the stored Invert Y, the two sensitivities, the two vertical sensitivities (#2201) and the two aim sensitivities are taken at the start" },
+  { re = 'controls: 152 of 152 line\(s\) read from .*NVForever\.ini, 8 changed: Invert Y 1, Mouse Sensitivity 0\.003, Input Device Controller, \[Controller\] Stick Sensitivity 0\.5, Mouse Vertical Sensitivity 0\.8, \[Controller\] Stick Vertical Sensitivity 1\.2, Mouse Aim Sensitivity 0\.6, \[Controller\] Stick Aim Sensitivity 1\.5; input device Controller', label = "the stored Invert Y, the two sensitivities, the two vertical sensitivities (#2201) and the two aim sensitivities are taken at the start" },
 ]
 
 [[scenario]]
@@ -38121,6 +38121,29 @@ order = [
 ]
 forbid = [
   { re = 'tonemapping presets: .* left out: ', label = "stage 2 preset file refused" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]
+
+[[scenario]]
+name = "visual-preset-stage3-editor-lut"
+source = "docs/design/tonemapping-presets.md stage 3: a user preset referencing a .cube 3D LUT loads and runs the GPU 3D LUT pass, and the live in-game Visual Preset Editor opens, switches tabs, adjusts a slider live, duplicates, saves, and closes cleanly"
+areas = ["graphics", "ui"]
+paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvforever/src/lut.rs", "engine/nvforever/src/lut.wesl", "engine/nvforever/src/preset_editor.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/bindings.rs"]
+env = { NVFOREVER_HOME = "visual-preset-stage3-home", NVF_PLAY_TEST_TONE_PRESET = "3", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:12", NVF_PLAY_TEST_SETTINGS = "9:page,10:tonemap-preset=Default,11:tonemap-preset=Smoke Stage 3", NVF_PLAY_TEST_PRESET_EDITOR = "13:open,14:tab=1,14.3:select=1,14.5:right,15:save,15.6:duplicate,16.0:ab,16.4:ab,16.8:close" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "17.5", "--graphics-only", "physical-pbr,glow,bloom", "--no-voice", "--no-lodgen", "--no-messages"]
+run_seconds = 19
+order = [[
+  { text = "NVF_PLAY_TEST_TONE_PRESET: wrote", label = "stage 3 test preset and .cube LUT are written into explicit home" },
+  { text = "tonemapping presets: Smoke Stage 3 (curve agx, exposure +0.15 EV, contrast 1.00, highlights 0.00, bloom x1.10 halation 0.15, lut smoke-warm.cube 75%)", label = "stage 3 preset with [lut] applies live" },
+  { text = "visual preset LUT: loaded smoke-warm.cube (2x2x2, strength 75%)", label = "3D .cube LUT parses and uploads to GPU" },
+  { text = "visual preset editor: open (active Smoke Stage 3)", label = "live in-game editor opens" },
+  { text = "visual preset editor: saved Smoke Stage 3 to", label = "editor saves live slider edits back to disk" },
+  { text = "visual preset editor: duplicated as Smoke Stage 3 Copy", label = "editor duplicates preset into a new file" },
+  { text = "visual preset editor: closed (state Menu -> Playing, active Smoke Stage 3 Copy", label = "editor held PlayState::Menu until closed cleanly back to play" },
+]]
+forbid = [
+  { re = 'tonemapping presets: .* left out: ', label = "stage 3 preset file refused" },
+  { re = 'visual preset LUT: could not load ', label = "3D LUT failed to load" },
   { text = "Caught rendering error", label = "a rendering (validation) error" },
 ]
 

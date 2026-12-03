@@ -874,6 +874,15 @@ pub fn pick(world: &mut World, i: usize, name: &str) -> bool {
     take(world, i, |w| pick(w, name))
 }
 
+/// Mark row `key` as owned by the player and write the current settings to `NVForever.ini`.
+/// Used after an in-game editor (such as `nvforever::preset_editor`) has already updated the
+/// row's backing resource so the new choice survives a restart.
+pub fn store_row(world: &mut World, key: &str) {
+    let Some(i) = world.get_resource::<Settings>().and_then(|s| s.index(key)) else { return };
+    own(world, i);
+    store(world);
+}
+
 /// The choice of `names` that `text` stands for: a name (any case), or the number an older
 /// slider of the row kept, read by `from_number` [design: the menu overhaul, owner
 /// 2026-11-15: a row of 7 or fewer values is a list; the number an INI or a test aid gave
