@@ -1166,21 +1166,20 @@ pub fn drive(
         .map(|(_, v, ..)| v.0)
         .collect();
     drop_stale_gesture_waits(&mut st.waiting, &stale_gestures);
-    // The actors whose fidgets on furniture end now (`furniture_fidget_ends`): one
-    // still waiting for its clip is dropped too, so it does not start (and show a frame
-    // before it is stopped) after its actor was drawn into a conversation. The player's
-    // own fidget on furniture is judged apart (`player_seated` below).
-    let fidget_off: HashSet<u32> = actors
-        .iter()
-        .map(|(_, v, ..)| v.0)
-        .filter(|a| *a != player_ref)
-        .filter(|a| {
-            let talking = talk_parts.iter().any(|p| p.actor.0 == *a);
-            let own_idles = seated_idlers.contains(a) && game.package_idles(FormId(*a)).is_some();
-            furniture_fidget_ends(on_furniture(game, *a), own_idles, talking)
-        })
-        .collect();
-    drop_furniture_fidget_waits(&mut st.waiting, &fidget_off);
+    // The actors whose fidgets on furniture end now (`furniture_fidget_ends`: getting
+    // off, a seated package's own idles, a conversation): one still waiting for its clip
+    // is dropped too, so it does not start (and show a frame before it is stopped)
+    // after. The player's own fidget on furniture is judged apart (`player_seated` below).
+    let fidget_stops = fidget_off(
+        actors.iter().map(|(_, v, ..)| {
+            let a = v.0;
+            let talking = talk_parts.iter().any(|p| p.actor.0 == a);
+            let own_idles = seated_idlers.contains(&a) && game.package_idles(FormId(a)).is_some();
+            (a, on_furniture(game, a), own_idles, talking)
+        }),
+        player_ref,
+    );
+    drop_furniture_fidget_waits(&mut st.waiting, &fidget_stops);
     for (_, v, _, idle, lo, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
         idle.0.check_owner(|s| owner_now(game, v.0, s));
@@ -1987,6 +1986,17 @@ fn end_furniture_fidget<C>(slot: &mut IdleSlot<C>, seated: bool, own_idles: bool
         }
         None => false,
     }
+}
+
+/// The actors whose fidget on furniture ends now, from `(actor, seated, own_idles,
+/// talking)`: those for which `furniture_fidget_ends` holds, the player left out (the
+/// player's own fidget on furniture is judged by `player_seated`) [design].
+fn fidget_off(actors: impl IntoIterator<Item = (u32, bool, bool, bool)>, player: u32) -> HashSet<u32> {
+    actors
+        .into_iter()
+        .filter(|&(a, seated, own_idles, talking)| a != player && furniture_fidget_ends(seated, own_idles, talking))
+        .map(|(a, ..)| a)
+        .collect()
 }
 
 /// Fidgets on furniture still waiting for their clip, of the actors in `off` (whose
@@ -2999,13 +3009,10 @@ mod tests {
             req(7, 4, IdleSource::Gesture),
             req(8, 5, IdleSource::FurnitureFidget),
         ];
-        // Actor 7 is seated and drawn into a conversation; actor 8 sits quietly.
-        let off: HashSet<u32> = [(7u32, true, false, true), (8, true, false, false)]
-            .into_iter()
-            .filter(|&(_, seated, own_idles, talking)| furniture_fidget_ends(seated, own_idles, talking))
-            .map(|(a, ..)| a)
-            .collect();
-        assert_eq!(off, HashSet::from([7]));
+        // Actor 7 is seated and drawn into a conversation; actor 8 sits quietly; actor 9
+        // has started getting off; the player (0x14), seated and talking, is judged apart.
+        let off = fidget_off([(7u32, true, false, true), (8, true, false, false), (9, false, false, false), (0x14, true, false, true)], 0x14);
+        assert_eq!(off, HashSet::from([7, 9]));
         drop_furniture_fidget_waits(&mut waiting, &off);
         let left: Vec<(u32, IdleSource)> = waiting.iter().map(|(r, _)| (r.actor.0, r.source)).collect();
         assert_eq!(left, [(7, IdleSource::Script), (7, IdleSource::Gesture), (8, IdleSource::FurnitureFidget)]);
