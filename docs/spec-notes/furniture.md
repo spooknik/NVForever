@@ -472,16 +472,21 @@ minimum–maximum, replay delays 0 unless given:
 - **A conversation ends a fidget** (`idles::furniture_fidget_ends`) [design]. Until
   2026-12-08 only getting off (and a seated package's own idles, idles.md §6) ended
   one, and a talking gesture is not picked while another idle plays (idles.md §12.2), so
-  a fidget started before the conversation went on through it: a seated speaker kept
-  pulling a slot machine's lever or typing at a terminal while it talked [hypothesis:
-  reported from an automated scan of a v0.9.2 playthrough video, Deputy Beagle in the
-  Vikki and Vance and Ranger Jackson; the code path read, not run]. The tree puts the
-  dialogue groups first under the chair and slot-machine stool nodes (§8.1) and the
+  a fidget started before the conversation went on through it and held the first
+  talking gesture off [observed: smoke furniture-fidget-ends-in-talk on main 524718849,
+  2026-12-08: the first seated gesture waited 3.6 s with two 'waits: another idle plays'
+  lines]. A seated speaker kept pulling a slot machine's lever or typing at a terminal
+  while it talked [hypothesis: reported from an automated scan of a v0.9.2 playthrough
+  video, Deputy Beagle in the Vikki and Vance and Ranger Jackson]. The chair and
+  slot-machine stool nodes hold dialogue groups ahead of their fidgets (§8.1) and the
   original asks its tree for the speaker and the listener at each line of a
-  conversation [documented: GECK wiki "Idle Animations"], so the fidget now fades out
-  as the actor enters the conversation and the furniture branch's talk and listen clips
-  take over. Whether the original cuts a running fidget at once or lets it play out
-  before the first line's pick is not known.
+  conversation [documented: GECK wiki "Idle Animations" (headed "Idle Animations
+  Window"), idles.md §9], so the fidget now fades out as the actor enters the
+  conversation and the furniture branch's talk and listen clips take over. A fidget
+  still waiting for its clip then is dropped, so it does not start after the
+  conversation began (`idles::drop_furniture_fidget_waits`) [design]. Whether the
+  original cuts a running fidget at once or lets it play out before the first line's
+  pick is not known.
 - Only in the game being played (`--play`): the furniture's state is told to the
   script runtime's game (`nvf_play::furniture::set_use`), not to the residents' own.
 - Log: `idle: … plays SitChairRelaxIdleA (… ) (FurnitureFidget)`, and at exit

@@ -6409,19 +6409,21 @@ expect = [
 [[scenario]]
 name = "furniture-fidget-ends-in-talk"
 source = "docs/spec-notes/furniture.md §8.3: a fidget on furniture ends when its actor is drawn into a conversation, so the furniture branch's talk and listen clips take over; until 2026-12-08 a running fidget held them off (a seated speaker kept pulling a slot machine's lever or typing at a terminal while it talked; reported from a v0.9.2 playthrough, Deputy Beagle and Ranger Jackson)"
-note = "Easy Pete sits on his porch chair (0010634A) at 15:00 and fidgets back to back (furniture-fidgets); the player stands by the next chair (00106349) and talks to him at 30 s. The no-waits line and the 1 s gap are the discriminators: before the fix the first gesture waited for the running fidget to end. [observed 2026-12-08: on main 524718849 the gesture waited 3.6 s with two 'waits: another idle plays' lines; on this branch it came 2 ms after the conversation started, with none]"
+note = "Easy Pete sits on his porch chair (0010634A) at 15:00 and fidgets back to back (furniture-fidgets); the player stands by the next chair (00106349) and talks to him at 30 s. The no-waits line and the 1 s gap are the discriminators: before the fix the first gesture waited for the running fidget to end. [observed 2026-12-08: on main 524718849 the gesture waited 3.6 s with two 'waits: another idle plays' lines; on this branch it came 2 ms after the conversation started, with none]. The no-waits count is safe because no response idle of Pete's own holds the gestures off: [observed 2026-12-08, fnvtool esm decode of FalloutNV.esm] Pete's two lines said in the runs, INFO 0x00104C60 ('Howdy. What can Easy Pete do for you?') and 0x0015EBF1, carry no speaker or listener idle (no SNAM/LNAM)."
 areas = ["idles", "furniture", "dialogue"]
 paths = ["engine/nvforever/src/idles.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_NEAR = "00106349", NVF_PLAY_TEST_TALK = "30:EasyPeteRef", NVF_PLAY_TEST_TALK_DELAY = "4" }
 args = ["--cell", "Goodsprings", "--play", "--hour", "15", "--no-voice", "--no-messages", "--npc-sit", "EasyPeteRef=0010634A:60"]
 run_seconds = 80
 expect = [
-  { re = 'idle: .* plays SitChairRelaxIdle[ABC] .*\(FurnitureFidget\)', label = "Easy Pete fidgets on his chair before the talk" },
-  "dialogue: conversation with EasyPeteRef started",
-  { re = 'talk gesture: EasyPeteRef (talks|listens) .* by FurnitureIdles > ', label = "seated talk or listen clips from the chair's dialogue group" },
   { gap = ["dialogue: conversation with EasyPeteRef started", { re = 'talk gesture: EasyPeteRef (talks|listens) .* by FurnitureIdles > ' }], range = [0, 1], label = "the first seated gesture comes at once when the conversation starts: the fidget no longer holds it off" },
   { text = "talk gesture: EasyPeteRef waits: another idle plays", after = "dialogue: conversation with EasyPeteRef started", count = 0, label = "no gesture waits for the fidget in the conversation" },
 ]
+order = [[
+  { re = 'idle: EasyPeteRef plays SitChairRelaxIdle[ABC] .*\(FurnitureFidget\)', label = "Easy Pete fidgets on his chair before the talk" },
+  { text = "dialogue: conversation with EasyPeteRef started", label = "then the conversation starts" },
+  { re = 'talk gesture: EasyPeteRef (talks|listens) .* by FurnitureIdles > ', label = "seated talk or listen clips from the chair's dialogue group" },
+]]
 
 [[scenario]]
 name = "idles-opening-own-body"
