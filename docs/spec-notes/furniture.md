@@ -470,12 +470,13 @@ minimum–maximum, replay delays 0 unless given:
   over the start of the getting-off clip, which starts where the body sits (§4)
   [design].
 - **A conversation ends a fidget** (`idles::furniture_fidget_ends`) [design]. Until
-  2026-12-08, besides StopIdle, package stops and hold breaks, only getting off (and a
-  seated package's own idles, idles.md §5) ended one, and a talking gesture is not picked while another idle plays (idles.md §12.2), so
-  a fidget started before the conversation went on through it and held the first
-  talking gesture off [observed: smoke furniture-fidget-ends-in-talk on main 524718849
-  (2026-12-06, an ancestor of the branch's base), 2026-12-08: the first seated gesture waited 3.6 s with two 'waits: another idle plays'
-  lines]. A seated speaker kept pulling a slot machine's lever or typing at a terminal
+  2026-12-08, besides StopIdle and ForceStopIdle, only getting off (and a seated
+  package's own idles, idles.md §5) ended one, and a talking gesture is not picked while
+  another idle plays (idles.md §12.2), so a fidget started before the conversation went
+  on through it and held the first talking gesture off [observed: smoke
+  furniture-fidget-ends-in-talk on main 524718849 (2026-12-06, an ancestor of the
+  branch's base), 2026-12-08: the first seated gesture waited 3.6 s with two 'waits:
+  another idle plays' lines]. A seated speaker kept pulling a slot machine's lever or typing at a terminal
   while it talked [hypothesis: reported from an automated scan of a v0.9.2 playthrough
   video, Deputy Beagle in the Vikki and Vance and Ranger Jackson]. The chair and
   slot-machine stool nodes hold dialogue groups ahead of their fidgets (§8.1) and the
@@ -484,12 +485,13 @@ minimum–maximum, replay delays 0 unless given:
   Window"), idles.md §9], so the fidget now fades out as the actor enters the
   conversation and the furniture branch's talk and listen clips take over. A fidget
   still waiting for its clip is dropped whenever `furniture_fidget_ends` holds (getting
-  off, a seated package's own idles, a conversation), so it does not start for one frame
-  after (`idles::drop_furniture_fidget_waits`) [design]. Where the furniture branch has
-  no dialogue leaf the actor can reach (the dance marker, beds, wall-lean dialogue past
-  its random gate, stools and crucifixes without procedure 4, many NPC-to-NPC
-  exchanges), nothing takes over: the fidget still ends and the actor shows the bare
-  furniture loop for the rest of the conversation [design]. Whether the
+  off, a seated package's own idles, a conversation), so it does not start, show a frame and
+  be stopped after (`idles::drop_furniture_fidget_waits`) [design]. Where the furniture
+  branch has no dialogue leaf the actor can reach, nothing takes over: the fidget still
+  ends and the actor shows the bare furniture loop for the rest of the conversation
+  [design]. That is the dance marker and the beds, which have no dialogue idles, and a
+  wall lean when its node's random < 30 gate fails (§8.1); whether NPC-to-NPC exchanges
+  reach a leaf elsewhere is not checked [hypothesis]. Whether the
   original cuts a running fidget at once or lets it play out before the first line's
   pick is not known.
 - Only in the game being played (`--play`): the furniture's state is told to the
