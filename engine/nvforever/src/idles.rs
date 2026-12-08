@@ -51,7 +51,8 @@
 //!   checked the same way for a fidget from the tree's furniture branch (a seated man
 //!   relaxing, a sleeper stirring, a dancer, a wall leaner); so is the player on
 //!   furniture in third person. It plays over the furniture's loop and ends (fades
-//!   out) when its actor starts getting off.
+//!   out) when its actor starts getting off or is drawn into a conversation (the
+//!   furniture branch's talking gestures take over).
 //!
 //! - **Talking gestures** (idles.md §12). An NPC in a conversation (with the player
 //!   in the dialogue screen, or with another actor) is given a gesture from the IDLE
@@ -1198,17 +1199,10 @@ pub fn drive(
         if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::CalmIdle && (moving || game.draws_weapon(FormId(v.0)) || game.is_dead(FormId(v.0)))) {
             c.play.stop();
         }
-        // A fidget on furniture ends when its actor starts getting off: it fades out over
-        // the start of the getting-off clip, which starts where the body sits
-        // (furniture.md §4) [design].
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && !on_furniture(game, v.0)) {
-            c.play.stop();
-        }
-        // So does one under a seated Find or Use Item At package with idles of its own:
-        // they take its place (a fidget that loops for ever would hold them off; Susie
-        // Mack and Christine Kendall in the G.O.A.T. sat down before their package began).
+        // A fidget on furniture ends as `furniture_fidget_ends` says: getting off, a
+        // seated package's own idles, or a conversation.
         let own_idles = seated_idlers.contains(&v.0) && game.package_idles(FormId(v.0)).is_some();
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && own_idles) {
+        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && furniture_fidget_ends(on_furniture(game, v.0), own_idles, talking)) {
             c.play.stop();
         }
         // A cower goes on while its actor runs and ends when it no longer flees
@@ -1949,6 +1943,25 @@ fn in_furniture_transition(game: &Game, actor: u32) -> bool {
 /// [design, #3407].
 fn gesture_ends(moving: bool, talking: bool, gesture_seated: bool, now_seated: bool) -> bool {
     moving || !talking || gesture_seated != now_seated
+}
+
+/// Whether a fidget on furniture ends (furniture.md §8.3):
+/// - its actor starts getting off (`seated` false): it fades out over the start of the
+///   getting-off clip, which starts where the body sits (furniture.md §4) [design];
+/// - its actor is seated by a Find or Use Item At package with idles of its own
+///   (`own_idles`): they take its place (a fidget that loops for ever would hold them
+///   off; Susie Mack and Christine Kendall in the G.O.A.T. sat down before their package
+///   began) [design];
+/// - its actor is drawn into a conversation (`talking`), so the furniture branch's
+///   dialogue idles take over (idles.md §12) [design]. The tree puts those first under
+///   the chair and slot-machine stool nodes [observed: the tree, furniture.md §8.1], and
+///   the original asks its tree for the speaker and the listener at each line of a
+///   conversation [documented: GECK wiki "Idle Animations"]. A gesture is not picked
+///   while another idle plays, so a fidget started before the conversation went on
+///   through it (a seated actor pulling a slot machine's lever or typing at a terminal
+///   while it talks).
+fn furniture_fidget_ends(seated: bool, own_idles: bool, talking: bool) -> bool {
+    !seated || own_idles || talking
 }
 
 /// Whether a dialogue response's own Speaker/Listener idle ends because it started while
@@ -2900,6 +2913,28 @@ mod tests {
         assert_eq!(clip_path_for(&game, FormId::PLAYER_REF, Some(IdlePov::Third), idle).as_deref(), Some("meshes\\characters\\_male\\idleanims\\specialidle_test.kf"));
         assert_eq!(strip_meshes_prefix("meshes/AnimGroupOverride/ModA/SpecialIdle_Test.kf"), "AnimGroupOverride\\ModA\\SpecialIdle_Test.kf");
         assert_eq!(strip_meshes_prefix("Meshes\\AnimGroupOverride\\ModA\\SpecialIdle_Test.kf"), "AnimGroupOverride\\ModA\\SpecialIdle_Test.kf");
+    }
+
+    #[test]
+    fn furniture_fidget_ends_in_a_conversation_so_the_seated_talk_idles_take_over() {
+        // Seated, no package idles, not talking: the fidget goes on.
+        assert!(!furniture_fidget_ends(true, false, false));
+        // Getting off, or a seated package's own idles: it ends, as before.
+        assert!(furniture_fidget_ends(false, false, false), "getting off ends the fidget");
+        assert!(furniture_fidget_ends(true, true, false), "a seated package's idles end the fidget");
+        // Drawn into a conversation while seated: it ends, so a gesture can be picked.
+        assert!(furniture_fidget_ends(true, false, true), "a conversation ends the fidget");
+
+        // Slot lifecycle: a looping fidget stopped as the conversation starts no longer
+        // counts as playing, so the gestures' "another idle plays" wait is not taken.
+        let mut slot: IdleSlot<u8> = IdleSlot::default();
+        assert!(slot.start(9, IdleSource::FurnitureFidget, None, 9, play(16.0, 0.67, None)));
+        slot.advance(5.0);
+        assert!(slot.playing().is_some_and(|p| p.source == IdleSource::FurnitureFidget));
+        if let Some(c) = slot.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && furniture_fidget_ends(true, false, true)) {
+            c.play.stop();
+        }
+        assert!(slot.playing().is_none(), "a stopped fidget leaves the slot free for a gesture");
     }
 
     #[test]

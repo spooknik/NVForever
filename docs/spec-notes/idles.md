@@ -777,7 +777,9 @@ menu (`MenuMode 1009 == 1`). Below it, in order (conditions abridged):
 - **Furniture** [from the data]: a seated actor goes into `FurnitureIdles` first, so it
   gets the chair's talk and listen clips, laid over its sitting clip as the speaker
   idles already are (§7). An actor whose furniture branch gives a leaf outside the
-  dialogue groups gets no gesture.
+  dialogue groups gets no gesture. A fidget on furniture playing when the conversation
+  starts fades out then, so it does not hold the gestures off for the whole
+  conversation (furniture.md §8.3) [design, 2026-12-08].
 - **Lip sync and head tracking** [design]: lip sync moves the face's vertices, not
   bones, so it plays on top of whatever the head does. Head tracking (dialogue-play.md
   §8.1) turns the head bone after the frame's animation and aims only the clip's slow
