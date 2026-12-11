@@ -67,7 +67,7 @@ pub fn built(ui: &Ui) -> Tiled {
         paths.extend(super::item_card::CARD_TEXTS.map(|t| format!("{CARD}/{card}/{t}")));
     }
     item_menu::built(ui, paths, || {
-        super::list::template_has(ui, BARTER_MENU, PATHS.template, PATHS.row, &[("text", PATHS.row_text), ("text", PRICE), ("image", MARK)])
+        super::list::template_has_first_kinds(ui, BARTER_MENU, PATHS.template, PATHS.row, &[(&["text"], PATHS.row_text), (&["text"], PRICE), (&["image", "rect"], MARK)])
     })
 }
 
@@ -187,7 +187,7 @@ impl BarterTiles {
                         let price=now.price.map_or_else(||"--".into(),barter::price_text);
                         if painted.text!=crate::menu::look::row_text(now)
                             || shown.rows[side as usize].get(index)!=Some(&(price,now.bartered)) {return None}
-                        (Target::Row(side,index),Some(side),self.view.rows[side as usize].get(index)?.tile)
+                        (Target::Row(side,index),Some(side),self.view.row_tile(side, index)?.tile)
                     }
                     MenuTile::Arrow(side,by)=>(Target::Command(Command::Category(side,by)),None,picked.tile),
                     MenuTile::Title(side)=>(Target::CategoryHeader(side),None,picked.tile),
@@ -264,6 +264,24 @@ impl BarterTiles {
     }
 }
 
+fn write_row_amounts(ui: &mut Ui, s: &Snapshot, view: &item_menu::MenuTiles) {
+    for side in SIDES {
+        let i = side as usize;
+        for ((row, (price, bartered)), shown) in view.rows[i].iter().zip(s.rows[i].iter().skip(view.row_start(side))).zip(s.common.lists[i].rows.iter().skip(view.row_start(side))) {
+            if let Some(t) = super::list::child(ui, row.tile, PRICE) {
+                ui.set_trait(t, "string", Value::Str(price.clone()));
+            }
+            if let Some(t) = super::list::child(ui, row.tile, MARK) {
+                ui.set_trait(t, "visible", on(*bartered || shown.equipped));
+                if ui.tile(t).kind != "rect" {
+                    // [documented: barter-menu.md sections 1 and 3] Open for an offered item.
+                    ui.set_trait(t, "filename", Value::Str(if *bartered { "interface\\shared\\marker\\square.dds" } else { "interface\\shared\\marker\\square_filled.dds" }.into()));
+                }
+            }
+        }
+    }
+}
+
 /// [design] File places and textures stay in the tree. Section 9 distinguishes measured
 /// barter writes from remaining container hypotheses; selection and affordability are the model's.
 fn write(ui: &mut Ui, s: &Snapshot, st: &mut BarterTiles) {
@@ -271,17 +289,8 @@ fn write(ui: &mut Ui, s: &Snapshot, st: &mut BarterTiles) {
     for side in SIDES {
         let i = side as usize;
         set(ui, PURSES[i], "string", Value::Str(s.purses[i].clone()));
-        for ((row, (price, bartered)), shown) in st.view.rows[i].iter().zip(&s.rows[i]).zip(&s.common.lists[i].rows) {
-            if let Some(t) = super::list::child(ui, row.tile, PRICE) {
-                ui.set_trait(t, "string", Value::Str(price.clone()));
-            }
-            if let Some(t) = super::list::child(ui, row.tile, MARK) {
-                ui.set_trait(t, "visible", on(*bartered || shown.equipped));
-                // [documented: barter-menu.md sections 1 and 3] Open for an offered item.
-                ui.set_trait(t, "filename", Value::Str(if *bartered { "interface\\shared\\marker\\square.dds" } else { "interface\\shared\\marker\\square_filled.dds" }.into()));
-            }
-        }
     }
+    write_row_amounts(ui, s, &st.view);
     if s.common.lists[s.common.focus as usize].selected.is_some() {
         st.last_focus = Some(s.common.focus);
     }
@@ -333,6 +342,7 @@ pub(super) fn write_system(
     if !switch.barter { return; }
     let scale=crate::menu::readability::size(readability.as_deref(),crate::menu_readability::MenuKind::Barter);
     st.view.set_text_scale(scale);
+    let mode_changed = st.view.set_virtualization(fonts.virtualize_lists());
     let model = active.0.as_ref().filter(|_| is_barter(active.0.as_ref()));
     let Some(rt) = script.rt.as_ref() else { return };
     let game = &rt.game;
@@ -366,6 +376,11 @@ pub(super) fn write_system(
         let changed_menu = st.view.needs_snapshot(menu);
         st.view.is_new(menu, &s.common);
         if changed_menu || st.shown.as_ref() != Some(&s) {
+            let resized = st.shown.as_ref().is_none_or(|old| old.common.lists.iter().zip(&s.common.lists)
+                .any(|(before, after)| before.rows != after.rows));
+            if changed_menu || mode_changed || resized {
+                item_menu::measure_list_rows(ui, &s.common, &mut st.view, &mut fonts);
+            }
             write(ui, &s, &mut st);
             told = true;
                 st.shown = Some(s);
@@ -375,6 +390,10 @@ pub(super) fn write_system(
             if st.normal_quote.as_ref() != m.trade.as_ref() {
                 st.normal_quote = m.trade.clone();
             }
+    }
+    let rows_changed = item_menu::refresh_shown_windows(ui, &mut st.view, &mut fonts);
+    if let Some(shown) = st.shown.as_ref().filter(|_| rows_changed) {
+        write_row_amounts(ui, shown, &st.view);
     }
     let texts = super::menus::texts(ui, menu);
     st.view.settle_shown(ui, &mut |ui, sizes| {
@@ -521,6 +540,8 @@ pub(crate) mod tests {
         assert!(!built(&Ui::new()).yes());
     }
 
+    const IMAGE_MARKER: &str = r#"<image name="BM_list_template_ItemMarker"/>"#;
+
     #[test]
     fn unloaded_filter_arrows_keep_title_clicks_keyboard_bindings_and_list_controls() {
         use fnv_ui::input::{no_measure, Input, Pointer};
@@ -587,18 +608,72 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_rect_marker_cannot_replace_the_barter_image() {
-        let ui = fixture(|xml| xml.replace(r#"<image name="BM_list_template_ItemMarker"/>"#, r#"<rect name="BM_list_template_ItemMarker"/>"#));
-        assert_eq!(built(&ui), Tiled::No(format!("{}/{}/{} missing", PATHS.template, PATHS.row, MARK)));
+    fn admission_uses_the_first_same_named_live_marker() {
+        let rect = r#"<rect name="BM_list_template_ItemMarker"/>"#;
+        let text = r#"<text name="BM_list_template_ItemMarker"/>"#;
+        let template = r#"<template name="BM_list_template_ItemMarker"><text name="Unused"/></template>"#;
+        for accepted in [rect.into(), format!("{rect}{text}"), format!("{template}{rect}")] {
+            let mut ui = fixture(|xml| xml.replace(IMAGE_MARKER, &accepted));
+            assert_eq!(built(&ui), Tiled::Yes);
+            let mut st = BarterTiles::default();
+            frame(&mut ui, &snapshot(), &mut st);
+            let marker = super::super::list::child(&ui, st.view.rows[1][0].tile, MARK).unwrap();
+            assert_eq!(ui.tile(marker).kind, "rect");
+            assert_eq!(ui.tile(marker).get("visible"), Some(&on(true)));
+        }
+        for rejected in [format!("{text}{rect}"), format!("{text}{IMAGE_MARKER}")] {
+            let ui = fixture(|xml| xml.replace(IMAGE_MARKER, &rejected));
+            assert_eq!(built(&ui), Tiled::No(format!("{}/{}/{} missing", PATHS.template, PATHS.row, MARK)));
+        }
     }
 
     #[test]
-    fn admission_accepts_an_image_marker_after_a_same_named_rect() {
-        let ui = fixture(|xml| xml.replace(
-            r#"<image name="BM_list_template_ItemMarker"/>"#,
-            r#"<rect name="BM_list_template_ItemMarker"/><image name="BM_list_template_ItemMarker"/>"#,
-        ));
-        assert_eq!(built(&ui), Tiled::Yes);
+    fn both_marker_shapes_render_all_four_trade_states_and_clear_on_reuse() {
+        use super::super::{layout::{Kind, layout_visible}, list};
+
+        let image = r#"<image name="BM_list_template_ItemMarker"><width>7</width><height>7</height></image>"#;
+        let rect = r#"<rect name="BM_list_template_ItemMarker">
+            <_SquarePadding>11</_SquarePadding>
+            <image name="square"><width>7</width><height>7</height>
+                <filename>square.dds</filename>
+            </image></rect>"#;
+        for (wrapper, marker_xml) in [(false, image), (true, rect)] {
+            let mut ui = fixture(|xml| {
+                xml.replace(IMAGE_MARKER, marker_xml).replace(
+                    r#"<text name="ListItemText"/>"#,
+                    r#"<text name="ListItemText"><x><copy>3</copy><add src="sibling(BM_list_template_ItemMarker)" trait="_SquarePadding"/></x></text>"#,
+                )
+            });
+            assert_eq!(built(&ui), Tiled::Yes);
+            let mut st = BarterTiles::default();
+            let mut s = snapshot();
+            let mut original_row = None;
+            for (equipped, offered) in [(false, false), (true, false), (false, true), (true, true), (false, false)] {
+                s.common.lists[1].rows[0].equipped = equipped;
+                s.rows[1][0].1 = offered;
+                frame(&mut ui, &s, &mut st);
+                let row = st.view.rows[1][0].tile;
+                assert_eq!(row, *original_row.get_or_insert(row));
+                let marker = list::child(&ui, row, MARK).unwrap();
+                let visible = equipped || offered;
+                assert_eq!(ui.tile(marker).get("visible"), Some(&on(visible)));
+                let (picture, filename) = if wrapper {
+                    let text = list::child(&ui, row, PATHS.row_text).unwrap();
+                    assert_eq!(ui.tile(text).get("x").map(Value::num), Some(14.0));
+                    assert!(ui.tile(marker).get("filename").is_none());
+                    (list::child(&ui, marker, "square").unwrap(), "square.dds")
+                } else {
+                    (marker, if offered { "interface\\shared\\marker\\square.dds" } else { "interface\\shared\\marker\\square_filled.dds" })
+                };
+                assert_eq!(ui.tile(picture).get("filename").unwrap().text(), filename);
+                let pieces = layout_visible(&ui, st.menu().unwrap(), &list::lines_size, true);
+                let drawn = pieces.iter().find(|piece| piece.tile == picture);
+                assert_eq!(drawn.is_some(), visible);
+                if let Some(piece) = drawn {
+                    assert!(matches!(&piece.kind, Kind::Image(_)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -869,6 +944,7 @@ pub(crate) mod tests {
             withheld: Default::default(),
             mult_set: Default::default(),
             hidden: Default::default(),
+            also_from: vec![also_from],
         });
         m.lists = [
             Listing { rows: vec![make_row(gun, "Pistol", false, Some(also_from))], ..Default::default() },
@@ -999,6 +1075,7 @@ pub(crate) mod tests {
             withheld: Default::default(),
             mult_set: Default::default(),
             hidden: Default::default(),
+            also_from: Vec::new(),
         });
         m.lists = [
             Listing { rows: vec![make_row(gun, "Pistol", Some(stock))], ..Default::default() },

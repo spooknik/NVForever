@@ -51,7 +51,7 @@ impl PerkData {
 }
 
 /// An enchantment (ENCH): its name, whether it is worn apparel's, and its value changes
-/// (actor value, magnitude, detrimental).
+/// (actor value, magnitude, written with a minus: `fnv_game::aid::written_minus`).
 #[derive(Clone, Debug, Default)]
 pub struct Ench {
     pub name: String,
@@ -154,7 +154,7 @@ impl Forms {
                         let magnitude = v.get("magnitude").and_then(|m| m.as_f64()).unwrap_or(0.0);
                         let (modifier, detrimental) = self.effect(b);
                         if let (true, Some(code)) = (modifier, code) {
-                            out.changes.push((code, magnitude, detrimental));
+                            out.changes.push((code, magnitude, fnv_game::aid::written_minus(code, detrimental)));
                         }
                     }
                     _ => {}
@@ -213,7 +213,7 @@ const PLAYER_BASE: FormId = FormId(7);
 /// Read everything the page shows. Without the scripts' game the figures it keeps are
 /// left out ("--").
 pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut ScriptState>) -> Snapshot {
-    let mut s = Snapshot { name: sim.name(PLAYER_BASE).unwrap_or("").to_string(), limbs: [1.0; 6], ..Snapshot::default() };
+    let mut s = Snapshot { name: sim.name(PLAYER_BASE).as_deref().unwrap_or("").to_string(), limbs: [1.0; 6], ..Snapshot::default() };
     // The hints' counts.
     let mut texts: [String; 4] = Default::default();
     let mut counts = [0; 4];
@@ -221,7 +221,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
     for (i, edid) in HINT_ITEMS.iter().enumerate() {
         let id = dobj[i].map(FormId).or_else(|| sim.forms.by_edid(edid));
         counts[i] = id.and_then(|id| sim.world.item_count(FormId::PLAYER_REF, id).ok()).unwrap_or(0);
-        let name = id.and_then(|id| sim.name(id)).unwrap_or(edid).to_string();
+        let name = id.and_then(|id| sim.name(id)).as_deref().unwrap_or(edid).to_string();
         texts[i] = model::hint_text(&name, counts[i]);
     }
     s.hints = Hints::new(texts, counts);
@@ -388,7 +388,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                 .filter_map(|x| {
                     let c = x.change?;
                     let (modifier, detrimental) = forms.effect(x.effect.0);
-                    modifier.then(|| Change { value: short(forms, c.code), amount: c.amount.abs(), detrimental })
+                    modifier.then(|| Change { value: short(forms, c.code), amount: c.amount.abs(), detrimental: fnv_game::aid::written_minus(c.code, detrimental) })
                 })
                 .collect();
             if changes.is_empty() {
@@ -419,7 +419,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                     let code = forms.ench_code(e.source.0, x.index)?;
                     // The amount the game applied (potency included, `fnv_game::aid`).
                     let amount = x.change.map_or(x.magnitude as f64, |c| c.amount.abs());
-                    modifier.then(|| Change { value: short(forms, code), amount, detrimental })
+                    modifier.then(|| Change { value: short(forms, code), amount, detrimental: fnv_game::aid::written_minus(code, detrimental) })
                 })
                 .collect();
             // Script effects shown by name (Psycho's "Damage +25%"), after the values (#3119).

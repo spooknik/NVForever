@@ -84,6 +84,7 @@ pub mod coop_prereqs;
 pub mod coop_questlines;
 pub mod coop_uniques;
 pub mod coop_perks;
+pub mod coop_party;
 pub mod coop_story;
 pub mod coop_rewards;
 pub mod coop_kills;

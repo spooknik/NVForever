@@ -389,7 +389,9 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   new run's whole command line. The new run gets none of the old run's test aids
   (`NVF_PLAY_TEST_*`) except `NVF_PLAY_TEST_HANDOFF_EXIT=1` (end once it has taken over
   and its world or main menu is in; smoke `load-handoff`; the smoke runner waits for the
-  processes a launch starts).
+  processes a launch starts) and `NVF_PLAY_TEST_HANDOFF_HOLD=<s>` (once the old run has ended,
+  its main thread stops that long, as on a slow machine; smoke
+  `split-screen-p2-stays-through-load`).
 - **A save that cannot be loaded** [owner 2026-11-01] (made with plugins that cannot be
   loaded now, damaged, of another format; nvforever `start_from_save`): the run opens the
   main menu instead, and once its window is up a message box says the save could not be

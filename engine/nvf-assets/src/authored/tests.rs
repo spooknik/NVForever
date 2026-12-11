@@ -329,6 +329,38 @@ fn members_in_formats_the_check_refuses_are_refused_before_they_load() {
     }
 }
 
+/// Uncompressed 24-bit members (`R8G8B8`, a legacy header): an `_orm` and an `_n` load and the
+/// set applies, the `_orm` at a size off the 4-texel grid too (the engine sets no size rule
+/// for it; `fnvtool pbr check` refuses both, its publishing rule); a 24-bit `_p` is refused
+/// by its format, one warning, as the check refuses it (#5132). Pins what the engine does
+/// with 24-bit packs (docs/handoff/pbr-loader-gaps-2026-12-11.md).
+#[test]
+fn uncompressed_24_bit_orm_and_normal_maps_apply_and_a_24_bit_height_map_is_refused() {
+    use crate::texture::bc5_tests::r8g8b8;
+    let dxt1 = legacy(b"DXT1", 4, 4, &[0xFF, 0xFF, 0, 0, 0, 0, 0, 0]);
+    let pack = Pack::of(vec![
+        ("textures/walls/rgb.dds", dxt1.clone()),
+        ("textures/pbr/walls/rgb_orm.dds", r8g8b8(6, 5, 1, &[0x40; 90])),
+        ("textures/pbr/walls/rgb_n.dds", r8g8b8(4, 4, 3, &[0x80; 63])),
+        ("textures/walls/rgbheight.dds", dxt1),
+        ("textures/pbr/walls/rgbheight_p.dds", r8g8b8(4, 4, 1, &[0x80; 48])),
+    ]);
+    let mut cache = TextureCache::default();
+    let mut images = Assets::<Image>::default();
+    let mut source = StoreTextures { textures: &mut cache, data: &pack.data, images: &mut images, formats: None };
+    let Some(PbrSet::Authored(set)) = source.pbr_set(&source.resolve("walls/rgb.dds")) else { panic!("a 24-bit `_orm` makes an authored set") };
+    let normal = set.normal.clone().expect("a 24-bit `_n` loads");
+    assert!(source.pbr_set(&source.resolve("walls/rgbheight.dds")).is_none(), "a 24-bit `_p` is refused: nothing to draw");
+    let warned: std::collections::HashSet<(String, Warned)> = cache.workers.authored.warned.lock().unwrap().clone();
+    let orm = images.get(&set.orm).unwrap();
+    assert_eq!((orm.texture_descriptor.format, orm.size()), (TextureFormat::Rgba8Unorm, UVec2::new(6, 5)), "linear, off the grid");
+    assert_eq!(&orm.data.as_deref().unwrap()[..4], &[0x40, 0x40, 0x40, 255]);
+    let n = images.get(&normal).unwrap();
+    assert_eq!((n.texture_descriptor.format, n.texture_descriptor.mip_level_count), (TextureFormat::Rgba8Unorm, 3), "three channels, as the game's normal maps");
+    assert!(!warned.iter().any(|(p, _)| p.contains("rgb_orm") || p.contains("rgb_n")), "no warning for the `_orm` or `_n`: {warned:?}");
+    assert!(warned.contains(&(r"textures\pbr\walls\rgbheight_p.dds".to_string(), Warned::Refused)), "{warned:?}");
+}
+
 /// #5132: a loose member whose header cannot be read is noted, and its header is not read
 /// again on the next lookup (here: the file made valid afterwards still gives nothing).
 #[test]

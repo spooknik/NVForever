@@ -426,6 +426,18 @@ and whether each was severed or exploded (`RefExtra::limbs_gone`).
   record reads −1: what killed is unknown and is not taken from the last hit [design].
 - **Dismembered Limbs** misc stat (36): +1 per part gone by the player's hit
   [hypothesis: counted per part, the player's kills only].
+- **OnDeath after the killing hit's roll** (#7230): in the game, where the engine rolls a
+  hit's dismemberment later in the frame (`nvf-play` `dismember::resolve`), a death from a
+  hit holds its OnDeath blocks and handlers until the frame's rolls are recorded
+  (`Game::run_held_deaths`; the next frame's `Game::tick` runs any left), so `IsLimbGone`
+  in OnDeath sees the part the killing hit took. The actor is dead (GetDead, death items)
+  from the hit on. The three bounty Fiends' OnDeath blocks choose the mangled head by
+  `IsLimbGone 1` [observed: FalloutNV.esm, CookCookScript 0x000F81BB, FiendVioletScript
+  0x000F81B9, FiendDriverNephiScript 0x000F81BA]. In the original OnDeath came 2.0 s
+  (fDyingTimer) after the death (npc-behaviour-compare.md §16.3) [hypothesis: that the
+  roll is recorded before it]. The 2 s delay itself is not made, so a goo or ash death,
+  whose GooEnd or DisintegrateEnd the effect's script sets later, still reads as whole in
+  OnDeath. Headless runs (no roll after the hit) run OnDeath with the hit, as before.
 
 The engine (`engine/nvforever/src/dismember.rs`) [design]:
 

@@ -66,6 +66,19 @@
 //! [observed 2026-11-19, `pipeline timing:` lines]. This needs wgpu's error scopes per
 //! thread (its `std` feature, vendored bevy_render's Cargo.toml).
 //!
+//! **On Metal** (macOS, 2026-12-03): pipelines compile on the render thread (a compile pool
+//! faulted the GPU there) and there is no list pool, so the list was never built ahead ("0
+//! built from it" at every screen) and each launch made every pipeline again the first time
+//! the game asked for it, during play for those first asked after a screen (a conversation,
+//! the weather, a new area). Metal has no pipeline cache wgpu can hand out (`the device has
+//! none`), but macOS keeps its own compiled-shader cache, so a pipeline made in an earlier
+//! launch of the same build takes about 0.2 ms instead of 50-600 ms. So while a start's or a
+//! travel's screen is up the render thread builds the list itself (vendored bevy_render
+//! `nvf_build_list_inline`, one at a time in what is left of the screen's 50 ms a frame after
+//! the game's own pipelines, `nvf_set_loading_screen`), and the screen waits for it like for
+//! its own pipelines (`pipeline_gate::count`, within `PIPELINE_CAP_SECS`), for at most 3 s of
+//! the render thread's time a screen (`NVF_LIST_SCREEN_BUDGET`); the rest waits for later screens.
+//!
 //! **Which home:** the cache folder of the home this run uses (`EngineHome::cache`). An
 //! unattended run without its own `NVFOREVER_HOME` reads and writes none, as it reads no
 //! INI (`nvf_play::settings::SettingsFile::for_run`). `NVF_PIPELINE_CACHE=0` turns all three
@@ -109,7 +122,7 @@ use bevy::render::RenderApp;
 use bevy::shader::nvf_composed::ComposedStore;
 use bevy::tasks::IoTaskPool;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -133,6 +146,17 @@ const MAX_DRIVER_BYTES: usize = 128 << 20;
 /// little-endian).
 const TRAILER_MAGIC: &[u8; 8] = b"NVFPCH01";
 const TRAILER_LEN: usize = TRAILER_MAGIC.len() + 8;
+/// Pipelines made through the driver cache outside Bevy's pipeline cache (the bounce light's
+/// kernels, `rtgi_volume/entry/device.rs`): counted with Bevy's asked
+/// pipelines, so that a save comes after them too ([`outside_pipelines_made`]).
+static OUTSIDE: AtomicU32 = AtomicU32::new(0);
+
+/// A pipeline was made through the driver cache outside Bevy's pipeline cache: the next quiet
+/// moment saves the cache with it, as for a pipeline Bevy was asked for.
+pub(crate) fn outside_pipelines_made() {
+    OUTSIDE.fetch_add(1, Relaxed);
+}
+
 /// The composed shaders' file in the cache folder.
 const COMPOSED_FILE: &str = "composed-shaders.bin";
 /// The pipeline list's file in the cache folder.
@@ -311,6 +335,9 @@ impl Plugin for PipelineDiskCachePlugin {
             (store, file)
         });
         let driver = kept.driver.then(|| driver_cache(world, &dir)).flatten();
+        // Recipes with ray queries (the RT effects' aid, rt_shadows.rs) are held at load and built
+        // ahead only once the device admitted the RT effects (`PipelineManifest::admit_ray_queries`,
+        // rt_shadows/render.rs); else kept in the file, never replayed.
         let list = kept.list.then(|| {
             let file = dir.join(LIST_FILE);
             let list = Arc::new(PipelineManifest::new());
@@ -327,6 +354,9 @@ impl Plugin for PipelineDiskCachePlugin {
                                 began.elapsed().as_secs_f64() * 1000.0,
                                 path.display()
                             );
+                            if reading.held_back() > 0 {
+                                info!("pipeline list: {} of them trace rays and are held back until the RT effects are admitted on this device; kept in the list", reading.held_back());
+                            }
                         }
                         Err(_) => {
                             reading.load(&[]);
@@ -390,7 +420,7 @@ fn note_screen_end(loading: Option<Res<nvf_play::loading::Loading>>, mut disk: R
     }
     let s = list.stats();
     info!(
-        "pipeline list: {} listed; by the screen's end {} built from it, {} of the {} pipelines asked taken from it ({} built by their own task, {} not in it), {} failed, {} left to build",
+        "pipeline list: {} listed; by the screen's end {} built from it, {} of the {} pipelines asked taken from it ({} built by their own task, {} not in it), {} failed, {} left to build{}",
         s.listed,
         s.replayed,
         s.served,
@@ -398,7 +428,8 @@ fn note_screen_end(loading: Option<Res<nvf_play::loading::Loading>>, mut disk: R
         s.claimed,
         s.fresh,
         s.failed,
-        list.queued()
+        list.queued(),
+        if cfg!(target_os = "macos") { format!("; {:.0} ms building it on the render thread so far", list.inline_ms()) } else { String::new() }
     );
     disk.at_screen_end = Some(s);
 }
@@ -576,7 +607,7 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
     }
     let quiet_since = *disk.quiet_since.get_or_insert(now);
     let since_save = disk.last_save.map(|t| now.duration_since(t).as_secs_f64());
-    let asked = gate.asked();
+    let asked = gate.asked().saturating_add(OUTSIDE.load(Relaxed));
     if disk.writing.load(Relaxed) || !due(asked, disk.saved_asked, Some(now.duration_since(quiet_since).as_secs_f64()), since_save) {
         return;
     }

@@ -70,7 +70,10 @@ description. This page is the summary.
   then the place as the Pip-Boy names it (an interior's name, or outdoors the region's
   map name). Two photos in one second get " (2)". The file is written on its own thread.
   "Photo saved" (or "Photo not saved") is photo mode's own notice, low in the middle of
-  the view for 2.5 s. The corner messages (items added, quests) wait, hidden and with
+  the view for 2.5 s. Under "Photo saved" a second line gives the file's full path (its
+  folder and name), cut from the front with "..." when it is too long for the backing, so
+  the name stays whole (#6642). The notice is hidden for the frame a picture is taken, so
+  a second photo taken while it shows never has it in the picture. The corner messages (items added, quests) wait, hidden and with
   their clocks stopped, until photo mode closes, as behind a menu.
 
 ## The game pauses

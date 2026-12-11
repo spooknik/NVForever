@@ -2217,6 +2217,43 @@ fn a_scripts_say_of_the_topic_being_said_leaves_the_line_playing() {
 }
 
 #[test]
+fn a_scripts_say_on_a_dead_or_disabled_speaker_is_refused_before_any_line_starts() {
+    // #7075: a line the next frame would cut (its speaker disabled, or dead and the topic
+    // not Death) is never started: no Say Once spent, no LineStarted, no begin script. A
+    // refused SayTo still ends with its SayToDone, as one that found no line.
+    let mut f = fixture();
+    // INFO_A's result script (TestGlobal to 3) as its begin script too.
+    let info = f.data.infos.get_mut(&FormId(INFO_A)).unwrap();
+    info.begin = info.end;
+    let speaker = FormId(NPC_REF);
+    let done = |g: &Game| g.var(InstKey::Ref { reference: speaker }, 1).num();
+    let started = |g: &Game| g.events.iter().filter(|e| matches!(e.kind, EventKind::LineStarted { .. })).count();
+    for dead in [false, true] {
+        let mut g = game(&f);
+        g.new_game();
+        if dead {
+            g.extra.entry(speaker).or_default().dead = true;
+        } else {
+            g.world.set_enabled(speaker, false).unwrap();
+        }
+        assert_eq!(g.say_by_script(speaker, Some(FormId::PLAYER_REF), FormId(TOPIC), true), None, "dead {dead}");
+        assert_eq!(g.say_by_script(speaker, None, FormId(TOPIC), false), None, "dead {dead}");
+        assert!(g.speech.is_empty(), "dead {dead}");
+        assert_eq!(started(&g), 0, "dead {dead}");
+        assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 5.0, "no begin script ran (dead {dead})");
+        g.frames(1);
+        assert_eq!(done(&g), 1.0, "the refused SayTo's SayToDone runs, the Say's does not (dead {dead})");
+        // Alive and enabled again: the Say Once line was not spent.
+        if dead {
+            g.extra.entry(speaker).or_default().dead = false;
+        } else {
+            g.world.set_enabled(speaker, true).unwrap();
+        }
+        assert_eq!(g.say_by_script(speaker, None, FormId(TOPIC), false), Some(FormId(INFO_A)), "dead {dead}");
+    }
+}
+
+#[test]
 fn an_actor_whose_traits_come_from_a_leveled_list_speaks_with_the_picked_entrys_voice() {
     // Issue #1051: generic actors take race, sex and voice type from a leveled list of
     // male and female entries (template flag "Traits"). The voice is the entry's, the

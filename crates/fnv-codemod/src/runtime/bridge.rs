@@ -213,11 +213,18 @@ pub(super) enum GuestOutput {
     Unit,
     Function(Result<types::Value, String>),
     Hook(Vec<u8>),
+    PreDamage(super::v02::combat_pipeline::DamageDecision),
+    DialogueChoice(super::v02::dialogue_audio::DialogueResponse),
 }
 
 pub(super) enum GuestCall<'a> {
+    GameLoaded,
+    Tick,
     Config(&'a str),
     Event(events::Event),
+    EventV02(super::v02::events_v02::EventV02),
+    PreDamage(super::v02::combat_pipeline::PreDamageEvent),
+    DialogueChoice(super::v02::dialogue_audio::DialogueChoiceEvent),
     Hook(hooks::Hook, Vec<u8>),
     Shutdown,
     Function {
@@ -228,8 +235,28 @@ pub(super) enum GuestCall<'a> {
 }
 
 impl GuestCall<'_> {
+    pub(super) fn is_exported(&self, tier: &Tier) -> bool {
+        match self {
+            Self::GameLoaded => tier.game_loaded.is_some(),
+            Self::Tick => tier.tick.is_some(),
+            _ => true,
+        }
+    }
+
     pub(super) async fn run(self, tier: &mut Tier) -> wasmtime::Result<GuestOutput> {
         match self {
+            Self::GameLoaded => {
+                tier.game_loaded
+                    .expect("checked export")
+                    .call_async(&mut tier.store, ())
+                    .await?
+            }
+            Self::Tick => {
+                tier.tick
+                    .expect("checked export")
+                    .call_async(&mut tier.store, ())
+                    .await?
+            }
             Self::Config(key) => {
                 if let Some(f) = tier.on_config {
                     f.call_async(&mut tier.store, (key.to_owned(),)).await?;
@@ -238,6 +265,23 @@ impl GuestCall<'_> {
             Self::Event(event) => {
                 if let Some(f) = tier.on_event {
                     f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::EventV02(event) => {
+                if let Some(f) = tier.on_event_v02 {
+                    f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::PreDamage(event) => {
+                if let Some(f) = tier.on_pre_damage {
+                    let (decision,) = f.call_async(&mut tier.store, (event,)).await?;
+                    return Ok(GuestOutput::PreDamage(decision));
+                }
+            }
+            Self::DialogueChoice(event) => {
+                if let Some(f) = tier.on_dialogue_choice {
+                    let (response,) = f.call_async(&mut tier.store, (event,)).await?;
+                    return Ok(GuestOutput::DialogueChoice(response));
                 }
             }
             Self::Hook(hook, input) => {

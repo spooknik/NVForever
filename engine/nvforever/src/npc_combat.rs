@@ -62,6 +62,8 @@
 //!   creature with no weapon drawn in its hands fights with such an embedded gun when its
 //!   skeleton has the gun's node (before 2026-10-24 embedded guns were never fired: the
 //!   sentry bot only struck) [design: which of several; the first equipped or carried].
+//!   A round gravity bends (a Securitron's grenade launcher) goes up on the low arc
+//!   that lands it on that point ([`gun_shot`]; combat-rules.md "An NPC's lobbed shot").
 //!   Inside its spread: the documented actor
 //!   spread for its weapon skill and its gait ([`shot_gait`]: walking or running as it
 //!   fires widens it, #2125), plus an aim that settles over
@@ -345,6 +347,110 @@ pub fn creature_body_reach(skeleton: Option<&str>) -> f32 {
 pub fn creature_reach(rnam: Option<f64>, skeleton: Option<&str>, scale: f32) -> f32 {
     rnam.filter(|r| *r > 0.0).map_or(CREATURE_REACH, |r| r as f32 + creature_body_reach(skeleton)) * scale
 }
+/// A fighter's hiding place from a target out of its reach (docs/design/combat-ai.md §24,
+/// #5260) [design].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReachHide {
+    /// Where it hides ([`PostKind::Hide`]) or goes with nowhere to hide
+    /// ([`PostKind::Withdraw`]); none while it looks for one.
+    pub post: Option<Post>,
+    /// Its health last frame (hurt there, it moves on).
+    pub health: f64,
+    /// Whether its target had a line of fire on it at its last look, and for how long
+    /// in a row it has had one there, seconds.
+    pub seen: bool,
+    pub seen_for: f32,
+    /// Seconds to its next look ([`tactics::HIDE_LOOK_EVERY`]) and its next search.
+    pub look_in: f32,
+    pub search_in: f32,
+    /// When it last moved on (clock).
+    pub moved_at: f32,
+    /// Places given up, not taken again (the latest [`REACH_GIVEN_UP`]).
+    pub given_up: Vec<V3>,
+}
+
+/// Hiding places given up that a fighter keeps away from (§24) [design].
+pub const REACH_GIVEN_UP: usize = 8;
+
+/// A gunman whose target is out of its reach hides once it has had no line of fire on it
+/// (it does not see it, or a wall stops its shot with no step aside) this long, seconds
+/// (§24) [design: a glimpse lost is no reason to run, as [`tactics::HIDE_SEEN_FOR`]].
+pub const GUN_BLIND_HIDE: f32 = 1.0;
+
+/// Whether a gunman's weapon reaches its target from where it stands (§24): within its
+/// gun's reach ([`GunReach::holds`] not `Far`) and for how long it has had no line of fire.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GunShot {
+    pub in_range: bool,
+    pub blind_for: f32,
+}
+
+/// Whether a fighter hides from its target out of its reach (§24, #5260) [design]: one
+/// whose chase found it out of reach (`marked`, `fnv_ai::alert`). A melee fighter or a
+/// creature always; a gunman (`gun`) only when its weapon cannot reach the target from
+/// where it stands: beyond its gun's reach, or with no line of fire on it for
+/// [`GUN_BLIND_HIDE`]. A gunman in range with a line of fire stands and shoots (the issue:
+/// "gunmen whose weapon cannot reach the player's spot").
+pub fn hides_out_of_reach(marked: bool, gun: Option<GunShot>) -> bool {
+    marked && gun.is_none_or(|g| !g.in_range || g.blind_for >= GUN_BLIND_HIDE)
+}
+
+/// Why a fighter left its hiding place from a target out of its reach (§24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveWhy {
+    Hurt,
+    Seen,
+    NoWay,
+}
+
+impl LeaveWhy {
+    pub fn text(self) -> &'static str {
+        match self {
+            LeaveWhy::Hurt => "hurt there",
+            LeaveWhy::Seen => "its target has a line of fire on it there",
+            LeaveWhy::NoWay => "no way there",
+        }
+    }
+}
+
+impl ReachHide {
+    /// Out of reach from now (`clock`), its health `health`: it looks for a place at once.
+    pub fn new(health: f64, clock: f32) -> Self {
+        Self { post: None, health, seen: false, seen_for: 0.0, look_in: 0.0, search_in: 0.0, moved_at: clock - tactics::HIDE_MOVE_GAP, given_up: Vec::new() }
+    }
+
+    /// One frame (`dt` seconds, at `clock`): whether it gives its place up now, and why
+    /// (§24) [design]. The AI dropped its post (`posted`, the post the AI holds for it,
+    /// is not its own: no way there); or, at most every [`tactics::HIDE_MOVE_GAP`], it was
+    /// hurt (`health` lower than last frame), or at its place (`at_spot`) its target has had
+    /// a line of fire on it ([`ReachHide::seen`]) for [`tactics::HIDE_SEEN_FOR`]. The place
+    /// given up is not taken again.
+    pub fn leave(&mut self, health: f64, posted: Option<PostKind>, at_spot: bool, clock: f32, dt: f32) -> Option<LeaveWhy> {
+        let hurt = health < self.health - 0.5;
+        self.health = health;
+        self.seen_for = if at_spot && self.seen { self.seen_for + dt } else { 0.0 };
+        let p = self.post?;
+        let why = if posted != Some(p.kind) {
+            LeaveWhy::NoWay
+        } else if clock - self.moved_at < tactics::HIDE_MOVE_GAP {
+            return None;
+        } else if hurt {
+            LeaveWhy::Hurt
+        } else if self.seen_for >= tactics::HIDE_SEEN_FOR {
+            LeaveWhy::Seen
+        } else {
+            return None;
+        };
+        self.post = None;
+        self.given_up.push(p.at);
+        if self.given_up.len() > REACH_GIVEN_UP {
+            self.given_up.remove(0);
+        }
+        (self.moved_at, self.seen, self.seen_for, self.search_in) = (clock, false, 0.0, 0.0);
+        Some(why)
+    }
+}
+
 /// A fleeing person hiding at its flee spot that its enemy has seen this long runs on
 /// to another spot, at most [`HIDE_MOVES`] times a flight (§12.2.1) [design].
 pub const HIDE_SEEN_SECONDS: f32 = 4.0;
@@ -354,6 +460,24 @@ pub const HIDE_MOVES: u8 = 2;
 pub use nvf_play::combat::{aims_down_sights, HIP_FIRE_WITHIN};
 /// Without a muzzle node, shots leave this far in front of the eyes, game units [design].
 pub(crate) const MUZZLE_AHEAD: f32 = 24.0;
+
+/// Where a gunman's shot starts and the way it leaves, before its spread: from the eyes,
+/// [`MUZZLE_AHEAD`] along the line to `aim_at`. A shot gravity does not bend goes along
+/// that line. One it does, `ballistics` = `(speed, gravity)` in units/s and units/s²
+/// (`Combat::projectile_ballistics`: a launcher's grenade, a thrown spear), goes up on the
+/// low arc that lands it on `aim_at` under the flight's own constant gravity, or at 45°
+/// beyond the arc's reach (`use_weapon::aim_dir`, the scripted weapon use's rule)
+/// [design; observed: player report, a Securitron's launcher grenade drops well short
+/// in NVForever and lands on its target in the original; hypothesis: the low arc;
+/// docs/spec-notes/combat-rules.md "An NPC's lobbed shot"].
+/// The muzzle a shot is drawn from does not change it (`fnv_combat::shot::leaving`).
+pub(crate) fn gun_shot(eyes: V3, aim_at: V3, ballistics: Option<(f32, f32)>) -> (V3, V3) {
+    let to = vec::sub(aim_at, eyes);
+    let straight = vec::scale(to, 1.0 / vec::len(to).max(1.0));
+    let origin = vec::add(eyes, vec::scale(straight, MUZZLE_AHEAD));
+    (origin, crate::use_weapon::aim_dir(origin, aim_at, ballistics, straight))
+}
+
 /// The chest as a fraction of the eye height (as `detection.rs` aims its sight).
 pub(crate) const CHEST: f32 = 0.75;
 /// A gunman fires only while its target is within this angle of straight ahead,
@@ -511,6 +635,10 @@ struct Fighter {
     hiding: bool,
     hide_seen: f32,
     hide_moves: u8,
+    /// Hiding from a target out of its reach (docs/design/combat-ai.md §24, #5260).
+    reach_hide: Option<ReachHide>,
+    /// How long a gunman has had no line of fire on its target, seconds ([`GunShot`]).
+    gun_blind_for: f32,
     /// Its last melee blow's swing, for a combo (module notes).
     swing: Option<NpcSwing>,
     /// Its feet last frame and its horizontal velocity (units/s, game space), for a power
@@ -834,6 +962,13 @@ struct Stats {
     /// times it ran on, seen.
     hides: usize,
     hides_seen: usize,
+    /// Out of reach (§24): fighters that hid from a target out of their reach, moves to a
+    /// new hiding place (hurt or seen there, or no way to it), moves away with nowhere to
+    /// hide, and times a target came within reach again.
+    reach_hides: usize,
+    reach_moves: usize,
+    reach_withdrawals: usize,
+    reach_again: usize,
     /// Hit reactions (crippled staggers) that held a fighter back, and blows being
     /// swung that they cut short.
     staggers: usize,
@@ -1689,7 +1824,7 @@ pub(crate) fn fight(
     let grenades = c.live_grenades();
     let clock = time.elapsed_secs();
     let space = location.as_deref().map(|l| l.interior.map_or(Space::World(l.world), Space::Interior));
-    let nav = nav.as_deref().map(|n| &n.graph);
+    let nav = nav.as_deref().map(|n| n.graph.as_ref());
     let mut still: Vec<u32> = Vec::new();
     // The player's swings (its blows, for those fighting it in close combat).
     let swings = cstats.as_deref().map_or(0, |s| s.swings);
@@ -1939,6 +2074,8 @@ pub(crate) fn fight(
                         hiding: false,
                         hide_seen: 0.0,
                         hide_moves: 0,
+                        reach_hide: None,
+                        gun_blind_for: 0.0,
                         range_held: None,
                         opened_fire: false,
                         maneuver_until: 0.0,
@@ -2200,7 +2337,87 @@ pub(crate) fn fight(
                 }
             }
             hold_fire |= caught.is_some();
-            if matches!(arm, Arm::Gun(_)) && !fleeing {
+            // Its target out of its reach (§24, #5260; `fnv_ai::alert` finds it): every
+            // fighter, gunman, melee fighter or creature, hides from it instead of
+            // standing in the open, moves on when hurt or seen there, moves away with
+            // nowhere to hide, and attacks again once a way reaches it.
+            // A gunman's weapon reaches from where it stands: it hides only from a target
+            // beyond its gun's reach or with no line of fire on it a while (§24, #5260
+            // review): no path to a player on a rock in range is no reason to stop shooting.
+            let marked = !fleeing && g.awareness.tactics.out_of_reach.get(&me).is_some_and(|o| o.target == target);
+            let no_line = !sees || fighter.tactic.wall.is_some_and(|w| w.step.is_none());
+            fighter.gun_blind_for = if no_line { fighter.gun_blind_for + dt } else { 0.0 };
+            let gun_reaches = matches!(arm, Arm::Gun(_)).then(|| GunShot { in_range: range_hold != Some(RangeHold::Far), blind_for: fighter.gun_blind_for });
+            let unreachable = hides_out_of_reach(marked, gun_reaches);
+            if !unreachable && fighter.reach_hide.take().is_some() {
+                f.stats.reach_again += 1;
+                if marked {
+                    info!("npc combat: {me_name} has a line of fire on {target_name} out of its reach ({away:.0} units away): it leaves its hiding place to shoot");
+                } else {
+                    info!("npc combat: {me_name} can reach {target_name} again ({away:.0} units away): it leaves its hiding place to attack");
+                }
+                if g.awareness.tactics.posts.get(&me).is_some_and(|p| matches!(p.kind, PostKind::Hide | PostKind::Withdraw)) {
+                    g.awareness.tactics.posts.remove(&me);
+                }
+            }
+            if unreachable {
+                let posted = g.awareness.tactics.posts.get(&me).map(|p| p.kind);
+                let rh = fighter.reach_hide.get_or_insert_with(|| {
+                    f.stats.reach_hides += 1;
+                    info!("npc combat: {me_name} cannot reach {target_name} ({away:.0} units away): it hides from it");
+                    ReachHide::new(health, clock)
+                });
+                // Does its target have a line of fire on it where it stands?
+                let at_spot = rh.post.is_some_and(|p| flat(p.at, feet) < tactics::AT_POST);
+                rh.look_in -= dt;
+                if at_spot && rh.look_in <= 0.0 {
+                    rh.look_in = tactics::HIDE_LOOK_EVERY;
+                    let chest = (eyes[2] - feet[2]) * CHEST;
+                    rh.seen = crate::detection::clear_sight(phys.as_deref_mut(), teyes, [feet[0], feet[1], feet[2] + chest]);
+                }
+                if let Some(why) = rh.leave(health, posted, at_spot, clock, dt) {
+                    f.stats.reach_moves += 1;
+                    info!("npc combat: {me_name} leaves its hiding place from {target_name}: {}", why.text());
+                }
+                if rh.post.is_none() {
+                    rh.search_in -= dt;
+                    if rh.search_in <= 0.0 {
+                        rh.search_in = tactics::COVER_RETRY;
+                        let mut avoid: Vec<V3> = g.awareness.tactics.posts.iter().filter(|(k, _)| **k != me).map(|(_, p)| p.at).collect();
+                        avoid.extend(rh.given_up.iter().copied());
+                        let chest = (eyes[2] - feet[2]) * CHEST;
+                        let found = match (nav, space) {
+                            (Some(nav), Some(space)) => tactics::find_hide(nav, space, feet, teyes, tactics::HIDE_RADIUS, &avoid, |want, inward| {
+                                let (spot, _) = tactics::spot_with_room(nav, phys.as_deref_mut(), space, want, inward)?;
+                                (!crate::detection::clear_sight(phys.as_deref_mut(), teyes, [spot[0], spot[1], spot[2] + chest])).then_some(spot)
+                            })
+                            .map(|at| (at, PostKind::Hide))
+                            .or_else(|| tactics::withdraw_point(nav, space, feet, tfeet, tactics::WITHDRAW_STEP).map(|at| (at, PostKind::Withdraw))),
+                            _ => None,
+                        };
+                        match found {
+                            Some((at, kind)) => {
+                                if kind == PostKind::Withdraw {
+                                    f.stats.reach_withdrawals += 1;
+                                    info!("npc combat: {me_name} has nowhere to hide from {target_name}, out of its reach: it moves away, {:.0} units", flat(at, feet));
+                                } else {
+                                    info!("npc combat: {me_name} hides from {target_name}, out of its reach, {:.0} units away", flat(at, feet));
+                                }
+                                rh.post = Some(Post { at, kind, run: true });
+                            }
+                            None => info!("npc combat: {me_name} has nowhere to hide from {target_name}, out of its reach, and nowhere to go"),
+                        }
+                    }
+                }
+                match rh.post {
+                    Some(p) => {
+                        g.awareness.tactics.posts.insert(me, p);
+                    }
+                    None => {
+                        g.awareness.tactics.posts.remove(&me);
+                    }
+                }
+            } else if matches!(arm, Arm::Gun(_)) && !fleeing {
                 let name = &me_name;
                 let t = &mut fighter.tactic;
                 let mut want_post: Option<Post> = None;
@@ -2344,12 +2561,13 @@ pub(crate) fn fight(
                         want_post = Some(Post { at, kind: PostKind::BackOff, run: false });
                     }
                 }
-                // The line of fire: a comrade (or the player, when not its target) in the way.
+                // The line of fire: a comrade (or the player, when not its target) in the way;
+                // for the player's teammate, anyone who would not attack the player (#6310).
                 let blocker = places
                     .iter()
                     .filter(|(k, _)| **k != id && **k != target.0)
                     .map(|(k, p)| (*k, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST]))
-                    .find(|(k, p)| tactics::in_line_of_fire(eyes, tchest, *p, tactics::LINE_OF_FIRE_WIDTH) && (*k == FormId::PLAYER_REF.0 || g.comrades(me, FormId(*k))) && !g.would_attack(me, FormId(*k)));
+                    .find(|(k, p)| tactics::in_line_of_fire(eyes, tchest, *p, tactics::LINE_OF_FIRE_WIDTH) && g.holds_fire_for(me, FormId(*k)));
                 match blocker {
                     Some((k, p)) => {
                         hold_fire = true;
@@ -2620,11 +2838,10 @@ pub(crate) fn fight(
             // Locked on its target (owner 2026-10-25: "if they have a target in sight they
             // should be locked on them"; "she still breaks focus to take cover"): a person
             // that sees its target faces it whatever it does, strafing on its way to cover
-            // or a post and fleeing to cover as well [design]. The original's gunmen held
-            // within about 1.5° of their target through every phase of the attack
-            // [observed 2026-10-25, observer campaign fiend_facing]. Not while it runs from
-            // its target away or by a door.
-            let running_off = flight.is_some_and(|fl| !matches!(fl.spot, Some((_, fnv_game::combat_group::FleeBy::Cover))));
+            // or a post [design]. The original's gunmen held within about 1.5° of their
+            // target through every phase of the attack [observed 2026-10-25, observer
+            // campaign fiend_facing]. Not while it flees ([`runs_off`]).
+            let running_off = runs_off(flight);
             // Who the AI does not run stands as it was put (and fires as it stands, above).
             if person && sees && !running_off && !reacting && residents.as_deref().is_some_and(|r| r.runs(id)) {
                 f.locks.insert(id, (target.0, tfeet));
@@ -3025,10 +3242,11 @@ pub(crate) fn fight(
                                 // has one (module notes).
                                 let embedded = if muzzle_at.contains_key(&id) { None } else { embedded_at(id, ws) };
                                 let muzzle = muzzle_at.get(&id).copied().or(embedded);
-                                let to = vec::sub(aim_at, eyes);
-                                let len = vec::len(to).max(1.0);
-                                let aim = vec::scale(to, 1.0 / len);
-                                let origin = vec::add(eyes, vec::scale(aim, MUZZLE_AHEAD));
+                                // A round gravity bends (a Securitron's grenade launcher) goes
+                                // up on the low arc that lands it on the aim point; any other
+                                // along the line ([`gun_shot`]).
+                                let ballistics = c.projectile_ballistics(&g.world, Some(g), me, *w, gravity);
+                                let (origin, aim) = gun_shot(eyes, aim_at, ballistics);
                                 if !fighter.opened_fire {
                                     fighter.opened_fire = true;
                                     let node = embedded.and(ws.embedded_node.as_deref()).map_or(String::new(), |n| format!(", shooting from its embedded weapon's node {n}"));
@@ -3040,6 +3258,15 @@ pub(crate) fn fight(
                                     None => f.stats.from_eyes += 1,
                                 }
                                 if first {
+                                    if let Some((speed, fall)) = ballistics {
+                                        let line = vec::normalize(vec::sub(aim_at, eyes));
+                                        info!(
+                                            "npc combat: {me} lobs its {} at {target_name}: {:.1} degrees above the line to it ({:.0} units, speed {speed:.0}, gravity {fall:.0})",
+                                            ws.edid.as_deref().unwrap_or("?"),
+                                            (aim[2].clamp(-1.0, 1.0).asin() - line[2].clamp(-1.0, 1.0).asin()).to_degrees(),
+                                            vec::len(vec::sub(aim_at, origin)),
+                                        );
+                                    }
                                     match muzzle {
                                         Some(m) => {
                                             let d = vec::sub(m, eyes);
@@ -3450,6 +3677,19 @@ fn describe(c: &Combat, arm: &Arm) -> String {
     }
 }
 
+/// Whether a fleeing actor is on its way and so not locked on its target: it turns to its
+/// way and runs forward, its body drawn at its walker's heading (`residents`: no lock and
+/// no aim, so no strafe and no backward clip). A fleeing actor in the original turned to its
+/// path and ran forward [observed: in the original game, by the player, 2026-12-10]; locked
+/// on the attacker it chased, a Freeside thug fleeing to cover ran backwards, facing his
+/// pursuer [observed in NVForever 2026-12-10, `flees from 0x4E000EC3 to cover`]. Arrived at
+/// a cover flee spot it waits facing the attacker, locked on it as before (combat-ai.md
+/// §12.2, "At the flee spot") [design]; a spot reached away or by a door, or none (cornered),
+/// keeps no lock, as before.
+pub(crate) fn runs_off(flight: Option<fnv_game::combat_group::Flight>) -> bool {
+    flight.is_some_and(|fl| fl.arrived.is_none() || !matches!(fl.spot, Some((_, fnv_game::combat_group::FleeBy::Cover))))
+}
+
 impl Fighters {
     /// Whom the person `reference` is locked on this frame, and where that target's feet
     /// are drawn, while it sees that target and does not run from it.
@@ -3465,7 +3705,7 @@ fn report(mut exit: MessageReader<AppExit>, fighters: Res<Fighters>, stats: Opti
     let s = &fighters.stats;
     let (hits, damage, died) = stats.map_or((0, 0.0, false), |c| (c.player_hits, c.player_damage, c.player_died));
     info!(
-        "npc combat summary: {} actors fought ({}); {} shots ({} from a muzzle, {} from the eyes; {} down the sights, {} from the hip, sights raised {} times), {} blows ({} went on a combo, the longest {}; {} missed: out of reach when they landed; {} melee decisions to hold), {} reloads ({} round by round); {} flee checks, {} fled ({} hid at their flee spot, {} ran on when seen there); the player was hit {hits} times for {damage:.1}{}; {} staggers held a fighter's attacks ({} blows cut short); {} frames a fighter waited to face its target",
+        "npc combat summary: {} actors fought ({}); {} shots ({} from a muzzle, {} from the eyes; {} down the sights, {} from the hip, sights raised {} times), {} blows ({} went on a combo, the longest {}; {} missed: out of reach when they landed; {} melee decisions to hold), {} reloads ({} round by round); {} flee checks, {} fled ({} hid at their flee spot, {} ran on when seen there); the player was hit {hits} times for {damage:.1}{}; {} staggers held a fighter's attacks ({} blows cut short); {} frames a fighter waited to face its target; {} hid from a target out of reach ({} moved to a new spot, {} moved away with nowhere to hide, {} reached it again)",
         s.fighters.len(),
         s.fighters.values().cloned().collect::<Vec<_>>().join(", "),
         s.shots,
@@ -3489,6 +3729,10 @@ fn report(mut exit: MessageReader<AppExit>, fighters: Res<Fighters>, stats: Opti
         s.staggers,
         s.blows_cut,
         s.unfaced,
+        s.reach_hides,
+        s.reach_moves,
+        s.reach_withdrawals,
+        s.reach_again,
     );
     let spread = |v: &[f32]| {
         let mut v = v.to_vec();
@@ -3584,6 +3828,27 @@ fn log_room(phys: Option<&mut PhysState>, name: &str, what: &str, feet: [f32; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fleeing actor on its way is never locked on its attacker, whatever its flee spot
+    /// (a Freeside thug fleeing to cover ran backwards facing his pursuer, 2026-12-10); at a
+    /// cover spot it is locked again, facing the attacker as it waits (combat-ai.md §12.2).
+    #[test]
+    fn a_fleeing_actor_on_its_way_is_not_locked_on_its_attacker() {
+        use fnv_game::combat_group::{FleeBy, Flight};
+        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false };
+        // Not fleeing: the lock is free to hold.
+        assert!(!runs_off(None));
+        // On its way, whatever it flees to (and before its way is planned): no lock.
+        for spot in [None, Some(FleeBy::Cover), Some(FleeBy::Away), Some(FleeBy::Door { door: FormId(0x10) })] {
+            assert!(runs_off(Some(flight(spot, None))), "on its way, {spot:?}");
+        }
+        // At a cover flee spot it waits facing the attacker.
+        assert!(!runs_off(Some(flight(Some(FleeBy::Cover), Some(5.0)))));
+        // Away, by a door, or cornered (no spot) it keeps no lock, as before.
+        for spot in [None, Some(FleeBy::Away), Some(FleeBy::Door { door: FormId(0x10) })] {
+            assert!(runs_off(Some(flight(spot, Some(5.0)))), "arrived, {spot:?}");
+        }
+    }
 
     fn ranged_cycle(ws: &WeaponStats) -> Cycle {
         Cycle::new(ws, Timing { interval: 0.1, fire_delay: 0.2, reload: 1.0, spin_up: 0.0, rounds: None, attach: None }, false, 2)
@@ -4248,6 +4513,80 @@ mod tests {
         assert_eq!(missile.holds(1200.0), None);
     }
 
+    /// Out of reach (combat-ai.md §24, #5260): a fighter leaves its hiding place when hurt
+    /// there or seen there a while, or when the AI found no way to it; not at every hit.
+    /// Out of reach (§24, #5260 review): a melee fighter or a creature hides; a gunman
+    /// only when its gun cannot reach the target from where it stands.
+    #[test]
+    fn a_gunman_hides_from_a_target_out_of_reach_only_when_its_gun_cannot_reach_it() {
+        // Not marked out of reach: nobody hides.
+        assert!(!hides_out_of_reach(false, None));
+        assert!(!hides_out_of_reach(false, Some(GunShot { in_range: false, blind_for: 10.0 })));
+        // A melee fighter or a creature out of reach hides.
+        assert!(hides_out_of_reach(true, None));
+        // A gunman in range with a line of fire (a player on a rock across a river, no
+        // path to it) stands and shoots; a line lost a moment is no reason to run.
+        assert!(!hides_out_of_reach(true, Some(GunShot { in_range: true, blind_for: 0.0 })));
+        assert!(!hides_out_of_reach(true, Some(GunShot { in_range: true, blind_for: GUN_BLIND_HIDE * 0.5 })));
+        // In range but no line of fire a while: it hides.
+        assert!(hides_out_of_reach(true, Some(GunShot { in_range: true, blind_for: GUN_BLIND_HIDE })));
+        // Beyond its gun's reach: it hides at once, line of fire or not.
+        assert!(hides_out_of_reach(true, Some(GunShot { in_range: false, blind_for: 0.0 })));
+    }
+
+    #[test]
+    fn a_fighter_hiding_from_a_target_out_of_reach_moves_on_when_hurt_or_seen() {
+        let post = Post { at: [100.0, 0.0, 0.0], kind: PostKind::Hide, run: true };
+        let hiding = |clock: f32| {
+            let mut rh = ReachHide::new(100.0, clock);
+            rh.post = Some(post);
+            rh
+        };
+        let posted = Some(PostKind::Hide);
+        // Unhurt and unseen, it stays.
+        let mut rh = hiding(10.0);
+        for i in 0..20 {
+            assert_eq!(rh.leave(100.0, posted, true, 10.0 + i as f32 * 0.1, 0.1), None);
+        }
+        // Hurt: it moves on, and keeps away from that place.
+        assert_eq!(rh.leave(80.0, posted, true, 12.0, 0.1), Some(LeaveWhy::Hurt));
+        assert_eq!((rh.post, rh.given_up.clone()), (None, vec![post.at]));
+        // Hurt again on its way to the next within HIDE_MOVE_GAP: it goes on there.
+        rh.post = Some(post);
+        assert_eq!(rh.leave(60.0, posted, false, 12.5, 0.1), None);
+        assert_eq!(rh.leave(40.0, posted, false, 12.0 + tactics::HIDE_MOVE_GAP, 0.1), Some(LeaveWhy::Hurt));
+        // Seen at its place: after HIDE_SEEN_FOR in a row, not before; a glimpse resets.
+        let mut rh = hiding(10.0);
+        rh.seen = true;
+        assert_eq!(rh.leave(100.0, posted, true, 10.0, 0.5), None);
+        rh.seen = false;
+        assert_eq!(rh.leave(100.0, posted, true, 10.5, 0.5), None);
+        rh.seen = true;
+        assert_eq!(rh.leave(100.0, posted, true, 11.0, 0.5), None);
+        assert_eq!(rh.leave(100.0, posted, true, 11.5, 0.5), Some(LeaveWhy::Seen));
+        // Seen on its way there is no reason: it is not there yet.
+        let mut rh = hiding(10.0);
+        rh.seen = true;
+        for i in 0..10 {
+            assert_eq!(rh.leave(100.0, posted, false, 10.0 + i as f32 * 0.5, 0.5), None);
+        }
+        // The AI found no way there: given up at once.
+        let mut rh = hiding(10.0);
+        assert_eq!(rh.leave(100.0, None, false, 10.0, 0.1), Some(LeaveWhy::NoWay));
+        assert_eq!(rh.given_up, vec![post.at]);
+        // Without a place, nothing to leave.
+        let mut rh = ReachHide::new(100.0, 10.0);
+        assert_eq!(rh.leave(10.0, None, false, 20.0, 0.1), None);
+        // Places given up are kept to the latest few.
+        let mut rh = hiding(0.0);
+        for i in 0..(REACH_GIVEN_UP + 3) {
+            rh.post = Some(Post { at: [i as f32, 0.0, 0.0], ..post });
+            assert_eq!(rh.leave(100.0, None, false, 0.0, 0.1), Some(LeaveWhy::NoWay));
+        }
+        assert_eq!(rh.given_up.len(), REACH_GIVEN_UP);
+        assert_eq!(rh.given_up[0], [3.0, 0.0, 0.0]);
+    }
+
     #[test]
     fn creatures_attack_on_the_run_within_the_ground_they_cover() {
         // Standing or walking slowly: no blow before it is within reach.
@@ -4497,6 +4836,8 @@ mod tests {
             hiding: false,
             hide_seen: 0.0,
             hide_moves: 0,
+            reach_hide: None,
+            gun_blind_for: 0.0,
             range_held: None,
             opened_fire: true,
             maneuver_until: 0.0,
@@ -4528,5 +4869,74 @@ mod tests {
         assert!(!keep_fighter_while_target_absent(&mut x, State::Combat, true, false, 20.0));
         assert!(!keep_fighter_while_target_absent(&mut x, State::Combat, false, true, 20.0));
         assert!(!keep_fighter_while_target_absent(&mut x, State::Normal, true, true, 20.0));
+    }
+
+    /// A Securitron's launcher grenade (FalloutNV.esm `SecuritronGrenadeProjectile`:
+    /// Missile, speed 2,000, gravity 1.5, range 10,000 [observed: PROJ DATA]) fired by a
+    /// gunman goes up on the low arc and, flown by the engine's own step, comes down on
+    /// the aim point; aimed along the line it dropped hundreds of units short. A shot
+    /// gravity does not bend keeps the line exactly.
+    #[test]
+    fn gunman_lobs_a_gravity_round_onto_its_aim_point_and_fires_others_straight() {
+        use fnv_combat::data::ProjectileStats;
+        use fnv_combat::projectile::{ActorId, CombatWorld, Projectile, WorldHit};
+        use fnv_combat::tuning::CombatTuning;
+
+        /// Open air: nothing to hit, so the flight is the integrator's alone.
+        struct Open;
+        impl CombatWorld for Open {
+            fn ray(&self, _from: V3, _to: V3, _ignore: &[ActorId]) -> Option<WorldHit> {
+                None
+            }
+            fn actors_near(&self, _point: V3, _radius: f32) -> Vec<(ActorId, V3)> {
+                Vec::new()
+            }
+        }
+        const WORLD_GRAVITY: f32 = 686.7;
+        let round = ProjectileStats { kind: Some("Missile".into()), speed: 2000.0, gravity: 1.5, range: 10_000.0, ..Default::default() };
+        let ballistics = Some((round.speed, round.fall() * WORLD_GRAVITY));
+        // The height of the flight where it has come `flat` units out from `from`.
+        let height_at = |from: V3, dir: V3, flat: f32| -> f32 {
+            let mut p = Projectile::spawn(&round, None, from, dir, Some(1), WORLD_GRAVITY, &CombatTuning::default());
+            let out = |q: V3| ((q[0] - from[0]).powi(2) + (q[1] - from[1]).powi(2)).sqrt();
+            for _ in 0..2000 {
+                let before = p.pos;
+                p.step(&Open, 1.0 / 60.0);
+                let (a, b) = (out(before), out(p.pos));
+                if b >= flat {
+                    let t = ((flat - a) / (b - a).max(1e-6)).clamp(0.0, 1.0);
+                    return before[2] + (p.pos[2] - before[2]) * t;
+                }
+            }
+            panic!("the round never came {flat} units out");
+        };
+        let eyes = [0.0, 0.0, 150.0];
+        // Level, down to a target's chest, up a slope, and near the launcher's 2,000 reach.
+        for aim_at in [[0.0, 600.0, 150.0], [800.0, 900.0, 60.0], [0.0, 1500.0, 400.0], [-1400.0, 1400.0, 90.0]] {
+            let (origin, aim) = gun_shot(eyes, aim_at, ballistics);
+            let (straight_origin, straight) = gun_shot(eyes, aim_at, None);
+            assert_eq!(origin, straight_origin, "the shot starts where it did");
+            assert!(aim[2] > straight[2], "the arc goes above the line to {aim_at:?}");
+            assert!((vec::len(aim) - 1.0).abs() < 1e-4);
+            let flat = ((aim_at[0] - origin[0]).powi(2) + (aim_at[1] - origin[1]).powi(2)).sqrt();
+            let lobbed = height_at(origin, aim, flat);
+            assert!((lobbed - aim_at[2]).abs() < 2.0, "lobbed onto {aim_at:?}: comes down at height {lobbed:.1}");
+            // Same heading, only pitched up.
+            let (h_aim, h_line) = ([aim[0], aim[1]], [straight[0], straight[1]]);
+            let cross = h_aim[0] * h_line[1] - h_aim[1] * h_line[0];
+            assert!(cross.abs() < 1e-4 && h_aim[0] * h_line[0] + h_aim[1] * h_line[1] > 0.0);
+            // The bug: along the line it falls well short of the aim point.
+            let dropped = height_at(origin, straight, flat);
+            assert!(aim_at[2] - dropped > 30.0, "straight at {aim_at:?} drops {:.0} units", aim_at[2] - dropped);
+        }
+        // Beyond the arc's reach (2,000² / 1,030 ≈ 3,883 units): thrown at 45°.
+        let far = [0.0, 6000.0, 150.0];
+        let (_, aim) = gun_shot(eyes, far, ballistics);
+        assert!((aim[2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+        // A shot gravity does not bend: exactly the old line from the eyes.
+        let aim_at = [300.0, 900.0, 80.0];
+        let to = vec::sub(aim_at, eyes);
+        let line = vec::scale(to, 1.0 / vec::len(to).max(1.0));
+        assert_eq!(gun_shot(eyes, aim_at, None), (vec::add(eyes, vec::scale(line, MUZZLE_AHEAD)), line));
     }
 }

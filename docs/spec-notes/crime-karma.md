@@ -160,6 +160,12 @@ a terminal that opens at its menu (unlocked, hacked before, password held) is no
   enter combat"; Combat Tab, GuardTrespass "when the player is trespassing"; hypothesis:
   the same count for owned cells]. GetTrespassWarningLevel reads the warnings. Leaving
   the cell clears them [design].
+- Goodsprings' gas station (GSGasStation, where the player meets Ringo) is no one's in
+  the base game: no XOWN on its CELL, no script that sets one, and no owner for it in
+  the original's saves [observed: FalloutNV.esm, the add-on masters, 28 original saves;
+  #6692]. A load order that gives it to GoodspringsRingoFaction makes Ringo warn as
+  above; whether the original's owners warn in such a cell at all is observer check 297.
+  Smoke: `ringo-gas-station-calm` (base game, no trespass) and `ringo-gas-station-owned`.
 - SendTrespassAlarm turns the actor at once ("all the way to fully trespassed on one
   call") [documented: notes].
 - The doors' "No Alarm" flag (REFR XTEL): "No trespass alarm will be sent when the

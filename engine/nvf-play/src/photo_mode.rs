@@ -37,7 +37,7 @@
 //! written as a PNG on its own thread to `<NVForever home>\Photos` ([`photos_dir`]), named by
 //! the local date and time and the place ([`photo_file_name`]): "NVForever 2026-11-10
 //! 01-23-45 Goodsprings.png". "Photo saved" is photo mode's own notice then, low in the
-//! middle of the view ([`NOTICE_SECONDS`]); the corner messages wait, hidden and with their
+//! middle of the view ([`NOTICE_SECONDS`]), the file's full path on a line below it (#6642); the corner messages wait, hidden and with their
 //! clocks stopped, until photo mode closes, as behind a menu (`crate::corner_messages`)
 //! [design: they are part of the HUD, which photo mode hides].
 //!
@@ -2162,7 +2162,7 @@ fn developed(
             Ok(path) => {
                 info!("photo mode: photo saved: {}", path.display());
                 info!("photo mode: notice: Photo saved");
-                photo.notice = Some(("Photo saved".to_string(), NOTICE_SECONDS));
+                photo.notice = Some((saved_notice(&path), NOTICE_SECONDS));
             }
             Err(e) => {
                 warn!("photo mode: the photo was not saved: {e}");
@@ -2419,17 +2419,57 @@ fn draw(
     }
 }
 
-/// Photo mode's notice: a line low in the middle of the view, on the panel's backing.
-fn spawn_notice(commands: &mut Commands, c: &mut Ctx, line: &str) {
-    const W: f32 = 360.0;
+/// The notice for a saved photo (#6642): "Photo saved", then on a line of its own the file
+/// it was written to, its folder and name in full, so the player can find it.
+fn saved_notice(path: &Path) -> String {
+    format!("Photo saved\n{}", path.display())
+}
+
+/// The widest a notice's backing grows, in interface units (960 is the view's height, so
+/// this fits a 4:3 view with room to spare).
+const NOTICE_MAX_W: f32 = 1100.0;
+
+/// `line` cut from the front until it fits `max` by `width`, the cut marked with "...": a
+/// path keeps its end (the file's name) when its folder is long.
+fn fit_from_start(line: &str, max: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(line) <= max {
+        return line.to_string();
+    }
+    let mut starts = line.char_indices().map(|(i, _)| i).skip(1);
+    loop {
+        let Some(i) = starts.next() else { return "...".to_string() };
+        let cut = format!("...{}", &line[i..]);
+        if width(&cut) <= max {
+            return cut;
+        }
+    }
+}
+
+/// Photo mode's notice: low in the middle of the view, on the panel's backing. Its first
+/// line in the menu's font; any further lines (a saved photo's path) in the help text's,
+/// each cut from the front to fit ([`fit_from_start`]).
+fn spawn_notice(commands: &mut Commands, c: &mut Ctx, notice: &str) {
+    const PAD: f32 = 20.0;
     const H: f32 = 64.0;
+    let mut lines = notice.lines();
+    let head = lines.next().unwrap_or_default();
+    let inner = NOTICE_MAX_W - PAD * 2.0;
+    let rest: Vec<String> = lines.map(|l| fit_from_start(l, inner, |s| c.text_width(FontKind::Body, s))).collect();
+    let widest = rest.iter().map(|l| c.text_width(FontKind::Body, l)).fold(c.text_width(FontKind::Menu, head), f32::max);
+    let w = (widest + PAD * 2.0).clamp(360.0, NOTICE_MAX_W);
+    let step = c.font_size(FontKind::Body) + 4.0;
+    let h = H + step * rest.len() as f32;
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), justify_content: JustifyContent::Center, ..default() };
-    let bar = Node { position_type: PositionType::Absolute, bottom: u(120.0), width: u(W), height: u(H), ..default() };
+    let bar = Node { position_type: PositionType::Absolute, bottom: u(120.0), width: u(w), height: u(h), ..default() };
     commands.spawn((NoticeRoot, full, GlobalZIndex(60))).with_children(|r| {
         r.spawn(bar).with_children(|b| {
-            glass(b, -60.0, -40.0, W + 120.0, H + 80.0);
-            let x = ((W - c.text_width(FontKind::Menu, line)) / 2.0).max(0.0);
-            c.text_in(b, FontKind::Menu, line, x, 14.0, false, amber(255.0));
+            glass(b, -60.0, -40.0, w + 120.0, h + 80.0);
+            let x = ((w - c.text_width(FontKind::Menu, head)) / 2.0).max(0.0);
+            c.text_in(b, FontKind::Menu, head, x, 14.0, false, amber(255.0));
+            for (n, line) in rest.iter().enumerate() {
+                let x = ((w - c.text_width(FontKind::Body, line)) / 2.0).max(0.0);
+                c.text_in(b, FontKind::Body, line, x, H - 10.0 + step * n as f32, false, amber(200.0));
+            }
         });
     });
 }
@@ -2606,6 +2646,28 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
 
 #[cfg(test)]
 mod tests {
+    /// #6642: a saved photo's notice names the file in full, below "Photo saved".
+    #[test]
+    fn saved_notice_names_the_file() {
+        let path = Path::new("/home/p/NVForever/Photos/NVForever 2026-12-07 13-53-46 Goodsprings.png");
+        let n = saved_notice(path);
+        let mut lines = n.lines();
+        assert_eq!(lines.next(), Some("Photo saved"));
+        assert_eq!(lines.next(), Some("/home/p/NVForever/Photos/NVForever 2026-12-07 13-53-46 Goodsprings.png"));
+        assert_eq!(lines.next(), None);
+    }
+
+    /// A long path is cut from the front, so the file's name stays whole.
+    #[test]
+    fn long_lines_are_cut_from_the_front() {
+        let width = |s: &str| s.chars().count() as f32 * 10.0;
+        assert_eq!(fit_from_start("short.png", 200.0, width), "short.png");
+        assert_eq!(fit_from_start("C:/a/very/long/folder/shot.png", 120.0, width), ".../shot.png");
+        // Multi-byte characters are cut on their boundaries.
+        assert_eq!(fit_from_start("ÄÖÜ/ß/é.png", 90.0, width), ".../é.png");
+        assert_eq!(fit_from_start("anything", 10.0, width), "...");
+    }
+
     use super::*;
 
     #[test]

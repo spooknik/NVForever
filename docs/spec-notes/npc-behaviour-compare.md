@@ -1236,8 +1236,10 @@ fDyingTimer read 2.
   the sample at 30.1 s read -2.57); OnDeath at 32.12 s.
 - **So.** In both deaths the xNVSE OnDeath event came 2.0 s (fDyingTimer) after the
   death, while GetDead already read 1. NVForever runs the OnDeath blocks with no dying
-  delay: at the kill, or, for a death inside a script, once that script run ends [design:
-  `Game::kill`, `crates/fnv-game/src/combat.rs:385`, `:412-416`]. That the OnDeath
+  delay: at the kill, or, for a death inside a script, once that script run ends, or, for a
+  killing hit in the game, once the frame's dismemberment rolls are recorded
+  (dismemberment.md §5, #7230) [design: `Game::kill`, `crates/fnv-game/src/combat.rs`
+  `record_death`]. That the OnDeath
   block runs with the event is a [hypothesis]. GetLifeState (JohnnyGuitar) was not
   installed.
 

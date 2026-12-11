@@ -265,6 +265,10 @@ pub enum LobbyRequest {
     Create(HostOptions),
     /// Close it (guests are told the game ended).
     Close,
+    /// Split screen's lobby (for player 2 only) opened to online players: a code is asked for.
+    OpenOnline(HostOptions),
+    /// Split screen's lobby closed to online players again; player 2 stays.
+    CloseOnline,
     /// A guest leaves its host's lobby.
     Leave,
     /// Look for the host of this code or address, with the lobby's password (empty: none).
@@ -314,6 +318,12 @@ enum Confirm {
 pub enum Hosting {
     #[default]
     Off,
+    /// Split screen's lobby for player 2 on this PC only: no online code is asked for until
+    /// the host opens it to online players ([`LobbyRequest::OpenOnline`]).
+    Local {
+        /// Why the last try to open it failed, if it did.
+        note: Option<String>,
+    },
     Open {
         code: String,
         /// Anything friends should know to get in, if anything.
@@ -455,6 +465,11 @@ pub struct LobbyScreen {
     /// A change of the wheel's loadout asked for (slot, the emote put in it or None to
     /// empty it), made by [`input`] next frame.
     edit: Option<(usize, Option<usize>)>,
+    /// The other players as voice chat shows them (co-op id, name, muted by this player) while
+    /// Voice chat is on, as of this frame, and a Mute pressed (the id), made by [`input`] next
+    /// frame. A mute is this game's own (nothing goes over the wire).
+    mutes: Vec<(u8, String, bool)>,
+    mute_ask: Option<u8>,
     /// The lobby browser: the host's choices, the password shown as typed, the password
     /// typed to join, the Join screen's tab, its search, filters and sort, the row opened
     /// (its code) and its Report asked.
@@ -556,6 +571,8 @@ enum Act {
     ReportNo,
     Create,
     Close,
+    OpenOnline,
+    CloseOnline,
     Leave,
     Join,
     Back,
@@ -587,6 +604,8 @@ enum Act {
     Lobby,
     Pane(LobbyTab),
     Setting(usize),
+    /// The Social tab's Mute for the player with this co-op id (voice chat, this game only).
+    Mute(u8),
 }
 
 pub struct LobbyPlugin;
@@ -642,6 +661,7 @@ fn option_acts(screen: &LobbyScreen, state: &LobbyState) -> Vec<Act> {
     }
     if tab == LobbyTab::Social {
         v.push(Act::Emotes);
+        v.extend(screen.mutes.iter().map(|(id, _, _)| Act::Mute(*id)));
     }
     v.extend(tab_rows(screen, state, tab).into_iter().filter(|r| r.locked.is_none()).map(|r| Act::Setting(r.row)));
     v.push(Act::Back);
@@ -675,6 +695,9 @@ fn acts(screen: &LobbyScreen, state: &LobbyState) -> Vec<Act> {
             let split = screen.split.map(|_| Act::Split);
             match state.hosting {
                 Hosting::Off => switch.into_iter().chain([Act::Public, Act::TitleBox, Act::PasswordBox, Act::ShowPassword, Act::Create]).chain(split).chain([Act::Back]).collect(),
+                Hosting::Local { .. } => [Act::Public, Act::TitleBox, Act::PasswordBox, Act::ShowPassword].into_iter().chain(host_acts(state)).chain([Act::OpenOnline]).chain(split).chain([Act::Back]).collect(),
+                // Split screen's lobby ends with split screen: only its online side closes.
+                Hosting::Open { .. } if state.split => switch.into_iter().chain(host_acts(state)).chain([Act::CloseOnline]).chain(split).chain([Act::Back]).collect(),
                 Hosting::Open { .. } => switch.into_iter().chain(host_acts(state)).chain([Act::Close]).chain(split).chain([Act::Back]).collect(),
             }
         }
@@ -849,7 +872,7 @@ fn input(
     sync: Option<Res<QuestSyncView>>,
     lobby: Option<Res<crate::lobby_settings::LobbySettings>>,
     mut split: Option<ResMut<crate::split_screen::SplitScreen>>,
-    (mut loadout, book): (Option<ResMut<crate::emotes::EmoteSlots>>, Option<Res<crate::emotes::EmoteBook>>),
+    (mut loadout, book, mut chat, mates): (Option<ResMut<crate::emotes::EmoteSlots>>, Option<Res<crate::emotes::EmoteBook>>, Option<ResMut<crate::coop_voice::VoiceChat>>, Option<Res<crate::coop_mates::SocialMates>>),
     (mut wheel, mut moved, hold, mut wheel_px): (MessageReader<bevy::input::mouse::MouseWheel>, MessageReader<bevy::window::CursorMoved>, Option<Res<crate::menu::WheelHold>>, Local<f32>),
 ) {
     let wheel_steps = wheel_steps(&mut wheel_px, wheel.read().map(|w| if w.unit == bevy::input::mouse::MouseScrollUnit::Line { w.y } else { w.y / 40.0 }).sum());
@@ -883,6 +906,16 @@ fn input(
             }
             l.save();
         }
+    }
+    // A Mute pressed last frame (voice chat's own state, this game only), and the players as
+    // the Social tab lists them: the others, while Voice chat is on.
+    if let (Some(id), Some(c)) = (screen.mute_ask.take(), chat.as_deref_mut()) {
+        let now = c.toggle_mute(id);
+        info!("lobby: voice mute of player {id} {}", if now { "on" } else { "off" });
+    }
+    let mutes = mutes_of(chat.as_deref(), mates.as_deref());
+    if screen.mutes != mutes {
+        screen.mutes = mutes;
     }
     // A row pressed last frame: kept at once (`crate::lobby_settings::set_text`).
     if let Some((k, v)) = screen.set_ask.take() {
@@ -1060,6 +1093,8 @@ fn input(
                 "report-yes" => Some(Act::ReportYes),
                 "report-no" => Some(Act::ReportNo),
                 "close" => Some(Act::Close),
+                "open-online" => Some(Act::OpenOnline),
+                "close-online" => Some(Act::CloseOnline),
                 // The Lobby menu itself, opened without the Co-op screen.
                 "options" => {
                     if screen.mode.is_none() {
@@ -1192,6 +1227,7 @@ fn take(screen: &mut LobbyScreen, state: &LobbyState, act: Act, asks: &mut Messa
     match act {
         // Taken by `sync_press`.
         Act::QuestSync | Act::Questlines | Act::Line(_) | Act::Confirm | Act::Cancel => {}
+        Act::Mute(id) => screen.mute_ask = Some(id),
         Act::Emotes => {
             screen.emotes = Some(None);
             screen.selected = 0;
@@ -1302,6 +1338,12 @@ fn take(screen: &mut LobbyScreen, state: &LobbyState, act: Act, asks: &mut Messa
         }
         Act::Close => {
             asks.write(LobbyRequest::Close);
+        }
+        Act::OpenOnline => {
+            asks.write(LobbyRequest::OpenOnline(screen.host.clone()));
+        }
+        Act::CloseOnline => {
+            asks.write(LobbyRequest::CloseOnline);
         }
         Act::Leave => {
             asks.write(LobbyRequest::Leave);
@@ -1439,6 +1481,15 @@ enum Piece {
     Heads(Vec<(Act, String, usize)>),
     /// A row of the Browse table: its cells, one a column.
     Cells(Act, Vec<String>, Shade),
+}
+
+/// The other players voice chat lists on the Social tab: (co-op id, name, muted by this
+/// player), while Voice chat is on; none otherwise.
+fn mutes_of(chat: Option<&crate::coop_voice::VoiceChat>, mates: Option<&crate::coop_mates::SocialMates>) -> Vec<(u8, String, bool)> {
+    match (chat, mates) {
+        (Some(c), Some(m)) if c.enabled => m.mates.iter().filter(|p| Some(p.id) != m.me).map(|p| (p.id, p.name.clone(), c.muted.contains(&p.id))).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -1607,6 +1658,9 @@ fn option_pieces(v: &mut Vec<Piece>, screen: &LobbyScreen, state: &LobbyState) {
     if tab == LobbyTab::Social {
         v.push(Line(tr("Emotes: yours alone, kept in your settings.").into(), Shade::Dim));
         v.push(Button(Act::Emotes, tr("Emotes").into()));
+        for (id, name, muted) in &screen.mutes {
+            v.push(Button(Act::Mute(*id), trf("Mute {name}: {state}", &[("name", name), ("state", &on_off(*muted))])));
+        }
     }
     for r in &rows {
         if r.locked.is_none() {
@@ -1670,6 +1724,25 @@ fn pieces(screen: &LobbyScreen, state: &LobbyState) -> Vec<Piece> {
                     v.push(Button(Act::Create, tr("Create Lobby").into()));
                     split_piece(&mut v, screen);
                 }
+                Hosting::Local { note } => {
+                    v.push(Line(tr("This lobby is for player 2 on this PC only. Open it to online players and friends can join with a code.").into(), Shade::Bright));
+                    if let Some(n) = note {
+                        v.push(Line(n.clone(), Shade::Bright));
+                    }
+                    host_options(&mut v, screen);
+                    players(&mut v, state);
+                    for (peer, name) in &state.asks {
+                        v.push(Line(trf("{name} asks to join:", &[("name", name)]), Shade::Bright));
+                        v.push(Button(Act::LetIn(*peer), trf("Let {name} In", &[("name", name)])));
+                        v.push(Button(Act::TurnAway(*peer), trf("Turn {name} Away", &[("name", name)])));
+                    }
+                    for (id, name) in &state.guests {
+                        v.push(Button(Act::Kick(*id), trf("Kick {name}", &[("name", name)])));
+                        v.push(Button(Act::Ban(*id), trf("Ban {name}", &[("name", name)])));
+                    }
+                    v.push(Button(Act::OpenOnline, tr("Open to online players").into()));
+                    split_piece(&mut v, screen);
+                }
                 Hosting::Open { code, note } => {
                     v.push(Line(tr("Lobby code:").into(), Shade::Dim));
                     v.push(Big(code.clone()));
@@ -1693,7 +1766,11 @@ fn pieces(screen: &LobbyScreen, state: &LobbyState) -> Vec<Piece> {
                         v.push(Button(Act::Kick(*id), trf("Kick {name}", &[("name", name)])));
                         v.push(Button(Act::Ban(*id), trf("Ban {name}", &[("name", name)])));
                     }
-                    v.push(Button(Act::Close, tr("Close Lobby").into()));
+                    if state.split {
+                        v.push(Button(Act::CloseOnline, tr("Close to online players").into()));
+                    } else {
+                        v.push(Button(Act::Close, tr("Close Lobby").into()));
+                    }
                     split_piece(&mut v, screen);
                 }
             }
@@ -2339,6 +2416,39 @@ mod tests {
         assert_eq!(s.split_ask, Some(false), "End Split Screen asks for it off");
     }
 
+    /// Split screen's lobby (for player 2 on this PC) shows no code and no "asking": its page
+    /// has the host's choices and one action, Open to online players; once opened it shows
+    /// the code and the matching Close to online players, never Close Lobby (that would end
+    /// player 2's lobby too). Single player and an ordinary lobby keep Create and Close Lobby.
+    #[test]
+    fn split_screens_lobby_has_a_separate_open_to_online_players_action() {
+        let mut screen = opened(Mode::Host);
+        screen.coop = true;
+        screen.split = Some(true);
+        let local = LobbyState { hosting: Hosting::Local { note: None }, split: true, guests: vec![(1, "Bruiser".into())], ..default() };
+        let p = pieces(&screen, &local);
+        assert!(p.contains(&Piece::Button(Act::OpenOnline, "Open to online players".into())), "{p:?}");
+        assert!(!p.iter().any(|x| matches!(x, Piece::Big(_) | Piece::Button(Act::Close | Act::Create | Act::CloseOnline, _))), "no code, nothing to close: {p:?}");
+        assert!(!format!("{p:?}").contains("asking"));
+        assert_eq!(acts(&screen, &local), vec![Act::Public, Act::TitleBox, Act::PasswordBox, Act::ShowPassword, Act::Kick(1), Act::Ban(1), Act::OpenOnline, Act::Split, Act::Back]);
+        // The action asks with the host's choices, as Create Lobby does.
+        screen.host.title = "Vegas run".into();
+        let asked = run_take(&mut screen, &local, &[Act::OpenOnline]);
+        assert_eq!(asked, vec![LobbyRequest::OpenOnline(HostOptions { public: false, title: "Vegas run".into(), password: String::new() })]);
+        // Opened: the code, and the matching action.
+        let open = LobbyState { hosting: Hosting::Open { code: "K7Q-M2X".into(), note: None }, split: true, ..default() };
+        let p = pieces(&screen, &open);
+        assert!(p.contains(&Piece::Big("K7Q-M2X".into())));
+        assert!(p.contains(&Piece::Button(Act::CloseOnline, "Close to online players".into())));
+        assert!(!p.iter().any(|x| matches!(x, Piece::Button(Act::Close, _))));
+        assert_eq!(acts(&screen, &open), vec![Act::CloseOnline, Act::Split, Act::Back]);
+        assert_eq!(run_take(&mut screen, &open, &[Act::CloseOnline]), vec![LobbyRequest::CloseOnline]);
+        // An ordinary lobby (no split screen) is as it was.
+        let plain = LobbyState { hosting: Hosting::Open { code: "K7Q-M2X".into(), note: None }, ..default() };
+        assert!(acts(&screen, &plain).contains(&Act::Close) && !acts(&screen, &plain).contains(&Act::CloseOnline));
+        assert!(coop_held(&local).is_some());
+    }
+
     /// The switch cannot go off while a lobby is open or this game is a guest: its row
     /// says why and cannot be taken.
     #[test]
@@ -2782,6 +2892,55 @@ mod tests {
     /// The menu's three tabs and what is on each, for the host (everything editable but the
     /// guest's own switch) and for a guest (only its progression switch and its emotes).
     #[test]
+    fn mute_is_a_button_per_other_player_on_the_social_tab() {
+        use crate::coop_mates::{Mate, SocialMates};
+        use crate::coop_voice::VoiceChat;
+        // Listed only while Voice chat is on, the others only, with this player's own mutes.
+        let mates = SocialMates { me: Some(1), mates: vec![Mate { id: 2, name: "Ada".into(), ..default() }, Mate { id: 3, name: "Bo".into(), ..default() }], ..default() };
+        let mut chat = VoiceChat::default();
+        assert!(mutes_of(Some(&chat), Some(&mates)).is_empty(), "Voice chat off: nothing to mute");
+        assert!(mutes_of(None, Some(&mates)).is_empty() && mutes_of(Some(&chat), None).is_empty());
+        chat.enabled = true;
+        chat.muted.insert(3);
+        let list = mutes_of(Some(&chat), Some(&mates));
+        assert_eq!(list, vec![(2, "Ada".to_string(), false), (3, "Bo".to_string(), true)]);
+
+        let state = LobbyState { players: vec!["Cass (you)".into(), "Ada".into(), "Bo".into()], guest: true, ..default() };
+        let mut screen = opened(Mode::Options);
+        screen.mutes = list;
+        let tabs = LobbyTab::ALL.map(Act::Pane).to_vec();
+        assert!(!acts(&screen, &state).iter().any(|a| matches!(a, Act::Mute(_))), "not on Gameplay");
+        run_take(&mut screen, &state, &[tabs[2]]);
+        assert_eq!(acts(&screen, &state), [tabs.clone(), vec![Act::Emotes, Act::Mute(2), Act::Mute(3), Act::Back]].concat());
+        let p = pieces(&screen, &state);
+        assert!(p.contains(&Piece::Button(Act::Mute(2), "Mute Ada: Off".into())), "{p:?}");
+        assert!(p.contains(&Piece::Button(Act::Mute(3), "Mute Bo: On".into())), "{p:?}");
+        assert!(fits(&p));
+        // A press is only this game's own ask: no request goes out for the network.
+        let asked = run_take(&mut screen, &state, &[Act::Mute(2)]);
+        assert!(asked.is_empty(), "nothing goes over the wire");
+        assert_eq!(screen.mute_ask, Some(2));
+    }
+
+    #[test]
+    fn a_mute_pressed_toggles_the_voice_chat_mute() {
+        use crate::coop_voice::VoiceChat;
+        let mut app = App::new();
+        app.init_resource::<VoiceChat>().init_resource::<LobbyScreen>().init_resource::<LobbyState>().init_resource::<CoopSwitch>().add_message::<LobbyRequest>();
+        app.init_resource::<ButtonInput<KeyCode>>().add_message::<KeyboardInput>().init_resource::<Time<Real>>().insert_resource(LobbyAid(Vec::new()));
+        app.add_message::<bevy::input::mouse::MouseWheel>().add_message::<bevy::window::CursorMoved>();
+        app.add_systems(Update, input);
+        app.world_mut().resource_mut::<VoiceChat>().enabled = true;
+        app.world_mut().resource_mut::<LobbyScreen>().mute_ask = Some(2);
+        app.update();
+        assert!(app.world().resource::<VoiceChat>().muted.contains(&2), "muted for this player");
+        assert_eq!(app.world().resource::<LobbyScreen>().mute_ask, None);
+        app.world_mut().resource_mut::<LobbyScreen>().mute_ask = Some(2);
+        app.update();
+        assert!(app.world().resource::<VoiceChat>().muted.is_empty(), "pressed again: unmuted");
+    }
+
+    #[test]
     fn the_lobby_menu_has_gameplay_progression_and_social_tabs() {
         use crate::lobby_settings::{LobbySettings, GUEST_ONLY, HOST_SETS, ROWS};
         let key = |a: Act| match a {
@@ -2794,7 +2953,7 @@ mod tests {
         let tabs = LobbyTab::ALL.map(Act::Pane).to_vec();
         // Gameplay.
         let rows: Vec<&str> = acts(&host, &state).into_iter().map(key).filter(|k| !k.is_empty()).collect();
-        assert_eq!(rows, ["friendly-fire", "kill-in-conversation", "coop-ask"]);
+        assert_eq!(rows, ["friendly-fire", "kill-in-conversation", "difficulty-lock", "coop-ask", "coop-voice-range"]);
         assert_eq!(acts(&host, &state)[..3], tabs[..]);
         let p = pieces(&host, &state);
         assert!(p.contains(&Piece::Title("Lobby".into())));
@@ -2812,7 +2971,7 @@ mod tests {
         run_take(&mut host, &state, &[tabs[2]]);
         let list = acts(&host, &state);
         assert!(list.contains(&Act::Emotes));
-        assert_eq!(list.into_iter().map(key).filter(|k| !k.is_empty()).collect::<Vec<_>>(), ["extra-coop-games"]);
+        assert_eq!(list.into_iter().map(key).filter(|k| !k.is_empty()).collect::<Vec<_>>(), ["extra-coop-games", "party-mode"]);
         // A press asks for the row turned over; the store keeps it next frame.
         let games = ROWS.iter().position(|r| r.key == "extra-coop-games").unwrap();
         run_take(&mut host, &state, &[Act::Setting(games)]);

@@ -123,7 +123,8 @@ the bullet and note the ruling in the spec it links to.
     ([camera §4.1](spec-notes/camera.md))
 11. **Scope sway.** Sways by `scopewobble.nif`, at most half of spread × 5.955°, halved
     unless you fired in the last 0.5 s (about 1° for a new character's sniper rifle).
-    The scope comes up 0.25 s after Block. ([weapon-scopes](spec-notes/weapon-scopes.md))
+    The scope comes up as Block is pressed, the zoom running behind it (#6972; was 0.25 s
+    later, at full zoom). ([weapon-scopes](spec-notes/weapon-scopes.md))
 12. **Blood on the screen when hurt.** ceil(lost/max × 25) splats for 20 s, at most 25,
     and it can cover the view in fights. Less? ([screen-splatter §4](spec-notes/screen-splatter.md))
 27. **NPCs use their stimpaks.** A hurt NPC (in a fight, or hit within the last 15 s) uses
@@ -193,6 +194,13 @@ the bullet and note the ruling in the spec it links to.
   searches, and survives everything shorter; then the two tests of 36771e3f5 change.
 
 ## Tier 2: movement and controls feel
+
+- **The closer aiming camera and how fast the camera moves between spots (#6799).**
+  [design, #6799] Gameplay › Camera's `aim-shoulder-camera` (the third-person camera
+  coming in over the shoulder while you aim) is a choice to make: ship it on or off?
+  And the camera's move between its spots (behind you, over the shoulder, the aiming
+  spot) now takes about 2 frames, close to a cut; about 0.4 s would glide instead, but
+  lag behind a quick aim. Which do you want?
 
 - **Harmless authored drops without Allow Falls (#2532).** [design, #2532]
   Use `fJumpFallHeightMin` (`SAFE_DROP_HEIGHT` fallback 600) as the per-link safety
@@ -337,6 +345,17 @@ the bullet and note the ruling in the spec it links to.
     ([actor-behaviour §5.1](design/actor-behaviour.md), `FOLLOW_STOP_INSET`)
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
+
+- **A companion's stray shots are forgiven like your own in a fight, Neutrals included
+  (#6310).** [design] A companion's hit on someone it is not fighting counts as your
+  friendly fire, judged by how that actor stands to you, always with the in-combat
+  allowances: an ally of yours never turns, a friend or a neutral bystander only after
+  more than 4 hits (iFriendHitCombatAllowed in FalloutNV.esm) within fFriendHitTimer, and then on
+  the companion alone. Companions also hold fire or step aside when anyone who would not
+  attack you is in the way. Your own hits still turn a neutral at once. Choices: (a) keep
+  it; (b) a neutral turns at a companion's first stray hit, as at yours. Observer check
+  6310-companion-stray-hits asks the original
+  ([provocation module notes](../crates/fnv-game/src/provocation.rs)).
 
 - **Sound occlusion: off by default, on the Sound tab, and voices muffled too (#6028).**
   [design] Physics rays muffle placed sounds behind walls, floors and closed doors: up to
@@ -966,6 +985,14 @@ the bullet and note the ruling in the spec it links to.
   seen. Ruling otherwise: such corpses are shown dead without a ragdoll (no physics, no
   fall-through warnings from them) ([physics §4.3](spec-notes/physics.md),
   [dead-on-spawn §3](spec-notes/dead-on-spawn.md))
+- **Trudy and Joe Cobb appear only once Sunny's tutorial is over (#7257).** [observed:
+  FalloutNV.esm] Both start disabled; only Sunny's last line (0x0015F8B6, reached from every
+  way out of Back in the Saddle and the campfire) or Sunny's death enables them. A player who
+  skips Sunny, or takes the campfire part and never brings the ingredients, finds no Trudy,
+  so Ghost Town Gunfight never starts (a player report). NVForever keeps the data's rule;
+  smoke `trudy-after-sunny-declined`/`-night` show the chain works. Ruling otherwise: enable
+  them on the player's first entry into the saloon after leaving Doc Mitchell. Observer check
+  7257-trudy-before-sunny asks the original ([dialogue §5.1](spec-notes/dialogue.md)).
 
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
@@ -1115,3 +1142,13 @@ Not a gameplay decision, and not needed before phase M5. The script host (an aut
 route with no compiler) runs either Lua or GECK/xNVSE-style script compiled by
 NVForever's own compiler. Hooks for ESP scripts are a third option.
 [code-mods](design/code-mods.md) §12.1, §17 item 8.
+
+## Launcher: the mod list on the game's command line (2026-12-10)
+
+Not a gameplay decision. The launcher gives the game its mod list as one `--mod-layer
+<folder>` per enabled mod. Windows caps a command line at 32,767 characters, which a list of
+roughly 300 to 400 mods under a usual path fills [hypothesis: estimated, not measured]. The launcher
+now refuses such a start with a message (#7248). The lasting fix is an engine change: a
+launch option that names a file holding the list (say `--mod-layers-file <path>`), written by
+the launcher before each start. Yes, or keep the refusal and the per-mod arguments?
+[launcher-mods](design/launcher-mods.md), umbrella #7235.

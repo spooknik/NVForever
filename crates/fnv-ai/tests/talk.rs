@@ -597,44 +597,35 @@ fn a_player_within_the_activate_distance_is_greeted_on_the_spot() {
     assert!((s.game.world.peek(FormId(R_GREET)).unwrap().rot[2] - heading).abs() < 1e-4);
 }
 
-/// Case 2 with "Do Not Control Target Movement" off: the player is walked into the
-/// trigger location (`Game::player_lead`, which the engine carries out) and the
-/// conversation opens there. Paladin Ramos's "Follow me" leaves the escort to the
-/// trigger box's OnTrigger block, which runs only with the player inside it (#2453).
+/// Case 2 with "Do Not Control Target Movement" off: the player is never walked (owner
+/// decision, #7293); the actor waits for the player to step into the trigger location
+/// and the conversation opens there. Paladin Ramos's "Follow me" leaves the escort to
+/// the trigger box's OnTrigger block, which runs only with the player inside it (#2453).
 #[test]
-fn a_controlled_target_is_walked_into_the_trigger_location_and_greeted_there() {
+fn a_controlled_target_is_greeted_once_it_steps_into_the_trigger_location() {
     let f = fixture();
     // Within the activate distance (212 units) but outside the box (it ends at y 950).
     let mut s = sim(&f, R_HOLD, [750.0, 1050.0, 0.0]);
-    // (Within LEAD_STUCK_SECONDS: this test walks the player only once.)
-    s.run(1.0);
+    s.run(3.0);
     assert_eq!(s.talks(), 0, "{:?}", s.events());
     assert!(s.game.dialogue.is_none());
     assert_eq!(s.agent(R_HOLD).talk, Some(Talking::Waiting));
-    // The lead: 48 units inside the box's north side, the player's x and height kept.
-    let lead = s.game.player_lead.expect("the player is led");
-    assert_eq!(lead.by, FormId(R_HOLD));
-    assert!((lead.to[0] - 750.0).abs() < 0.01 && (lead.to[1] - 902.0).abs() < 0.01 && lead.to[2] == 0.0, "{:?}", lead.to);
-    assert_eq!(s.events().iter().filter(|e| matches!(e, AiEvent::LeadsPlayer { .. })).count(), 1, "logged once: {:?}", s.events());
-    // There (the engine's walk): the greeting comes and the lead is over.
-    s.player_to(lead.to);
+    assert_eq!(s.events().iter().filter(|e| matches!(e, AiEvent::AwaitsTrigger { .. })).count(), 1, "logged once: {:?}", s.events());
+    // The player steps into the box on their own: the greeting comes there.
+    s.player_to([750.0, 902.0, 0.0]);
     s.run(1.0);
     assert_eq!(s.talks(), 1, "{:?}", s.events());
     assert_eq!(s.game.dialogue.as_ref().map(|c| c.actor), Some(FormId(R_HOLD)));
-    assert!(s.game.player_lead.is_none());
 }
 
 /// #3464 (Harland in the REPCONN basement): after a conversation, a package taken up
-/// afresh (ResetAI, as a trigger on the way out does) does not walk the player back into
-/// the trigger location; the actor greets where the player stands. After
-/// `LEAD_AGAIN_SECONDS` it walks the player in again.
+/// afresh (ResetAI, as a trigger on the way out does) greets where the player stands,
+/// once, rather than waiting for the trigger location again. After
+/// `TRIGGER_AGAIN_SECONDS` it waits for the trigger location again.
 #[test]
-fn after_a_conversation_the_player_is_not_walked_back_into_the_trigger_location() {
+fn after_a_conversation_the_actor_greets_where_the_player_stands() {
     let f = fixture();
-    let mut s = sim(&f, R_HOLD, [750.0, 1050.0, 0.0]);
-    s.run(1.0);
-    let lead = s.game.player_lead.expect("the player is led");
-    s.player_to(lead.to);
+    let mut s = sim(&f, R_HOLD, [750.0, 902.0, 0.0]);
     s.run(1.0);
     assert_eq!(s.talks(), 1, "{:?}", s.events());
     assert!(s.game.end_dialogue());
@@ -644,38 +635,15 @@ fn after_a_conversation_the_player_is_not_walked_back_into_the_trigger_location(
     s.player_to([750.0, 1050.0, 0.0]);
     s.game.run_source("HolderRef.ResetAI", Default::default()).unwrap();
     s.run(1.0);
-    assert!(s.game.player_lead.is_none(), "not walked back: {:?}", s.events());
     assert_eq!(s.talks(), 2, "greets where the player stands: {:?}", s.events());
     assert!(s.game.end_dialogue());
     s.run(0.5);
-    // Long after: walked in again.
-    s.run(fnv_ai::carry::LEAD_AGAIN_SECONDS);
+    // Long after: it waits for the trigger location again.
+    s.run(fnv_ai::carry::TRIGGER_AGAIN_SECONDS);
     s.game.run_source("HolderRef.ResetAI", Default::default()).unwrap();
     s.run(1.0);
-    assert!(s.game.player_lead.is_some_and(|l| l.by == FormId(R_HOLD)), "{:?}", s.events());
-}
-
-/// The walk into the trigger location gets no nearer (something solid in the way, here a
-/// player the engine never moves): after `LEAD_STUCK_SECONDS` the lead ends and the
-/// actor greets where the player stands, so the keys are not set aside for good (review
-/// of #2465). A walk that does get nearer keeps the lead.
-#[test]
-fn a_lead_that_gets_no_nearer_ends_and_the_actor_greets_where_the_player_stands() {
-    let f = fixture();
-    let mut s = sim(&f, R_HOLD, [750.0, 1050.0, 0.0]);
-    // Getting nearer, 15 units every half second: still led after 2.5 s.
-    for i in 1..=5 {
-        s.run(0.5);
-        s.player_to([750.0, 1050.0 - 15.0 * i as f32, 0.0]);
-    }
-    assert!(s.game.player_lead.is_some_and(|l| l.by == FormId(R_HOLD)), "{:?}", s.events());
-    assert_eq!(s.talks(), 0, "{:?}", s.events());
-    // Stuck at y 975, 73 units short of the point (y 902).
-    s.run(fnv_ai::carry::LEAD_STUCK_SECONDS + 1.0);
-    assert!(s.events().iter().any(|e| matches!(e, AiEvent::LeadStuck { left, .. } if (left - 73.0).abs() < 0.5)), "{:?}", s.events());
-    assert_eq!(s.talks(), 1, "{:?}", s.events());
-    assert_eq!(s.game.dialogue.as_ref().map(|c| c.actor), Some(FormId(R_HOLD)));
-    assert!(s.game.player_lead.is_none());
+    assert_eq!(s.talks(), 2, "{:?}", s.events());
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::AwaitsTrigger { .. })), "{:?}", s.events());
 }
 
 /// A wall or a closed door between the actor and the player holds the force greet back

@@ -250,7 +250,8 @@ tells them apart is the process's exit code, which only another process can read
   exit code 0xC00000FD (stack overflow)`. Codes named: `0xC00000FD` stack overflow,
   `0xC0000409` fail-fast, `0xC0000005` access violation, `0xC0000374` heap corruption,
   `0xC0000017` no memory, `0xC000013A` console closed, 1 an error exit or ended from
-  outside, 101 a panic in the main thread. Windows only; `NVF_EXIT_WATCH=0` turns it off.
+  outside, 101 a panic in the main thread, 1067 process aborted (Windows'
+  ERROR_PROCESS_ABORTED), `0xFFFFFFFF` exit code -1 (#5829). Windows only; `NVF_EXIT_WATCH=0` turns it off.
 - The line is part of the run log, so it is in the log sent with the crash, and the next
   start repeats it (`run log: the previous run's process ended with exit code …`).
 - Something outside that ends the game writes `run log: ended from outside: <key> (<words>)`
@@ -330,7 +331,9 @@ no install ID. Sending follows §8: never from a developer or test run without
 `NVF_REPORTS_ENDPOINT`, the project's server only from an official build. The screenshot
 is PNG, at most 1280 wide and halved until under 1.5 MiB; the save is written for the
 report under `<home>\reports\form\` and deleted once sent. Bevy's font draws the form
-[our choice: the player's text may be in any script].
+[our choice: the player's text may be in any script]. Both fields have a caret (#6975):
+arrows, Home/End (Ctrl: the whole field) and Delete move and edit at it, drawn as a lit
+block over the character it stands before.
 
 ### 3.4 Benchmark result (by hand, reports on)
 
@@ -498,7 +501,7 @@ per unchanged lock. The detectors are registered only while reports are enabled.
 | player stuck | movement input held for 5 s with < 16 units moved, not in a menu |
 | controls locked (`controls_locked`) | [design, #2403] unchanged dialogue, menu or scripted control groups for 60 real seconds, with at least 5 key/mouse/controller button press edges in the trailing 60 seconds |
 | path failure | pathfinding fails 3 times in a row for one actor |
-| script loop | one script runs > 5 ms in a frame, or the same script errors 100 times |
+| script loop | one script runs > 5 ms in a frame, or the same script errors 100 times. The event (`script_loop`) says the `script` (its unit: `Plugin.esm\|SCPT 0x…`, or for an extender handler the handler and the function it runs, such as `JIP main-loop callback (Mod.esp\|SCPT 0x…)`), the first `error`, the `last_error` when it differs (each cut to 200 characters, what the store keeps of a trimmed event) and the `function` the error's text names, if it names one (`anomaly.rs` `named_function`) [design, #6809]. The > 5 ms rule is not built |
 | hitch | a frame > 250 ms outside a load; frames with the game away (window unfocused, covered or minimised, app suspended, the second after each, or a frame of 30 s or more: the machine slept) count neither as hitches nor in the places' frame times [design, #3043] |
 | slow load | a load longer than 20 s. For the initial new game or save load, time before the window opens counts toward the limit. Those reports include `before_window` (startup phase timings in milliseconds) and `total_ms` (the combined pre-window and loading-screen time in milliseconds). Reports also describe each wait's end, the longest frame, the files read and the time in the reads (docs/design/loading-screen.md §1 step 7, #2407) |
 | memory | RAM or VRAM within 10 % of the budget, once a game is loaded (not at the start, when the RAM in use is other programs') |

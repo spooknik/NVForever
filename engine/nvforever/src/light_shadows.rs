@@ -1861,6 +1861,16 @@ struct Lamp {
     map_scale: f32,
 }
 
+/// What the sweep of every caster reads: the meshes removed, every caster, the layered places,
+/// the staged place's hold, and the lamps the RT effects hold slots for (none without them).
+type Sweep<'w, 's> = (
+    RemovedComponents<'w, 's, Mesh3d>,
+    Query<'w, 's, EveryCaster<'static>, EveryCasterFilter>,
+    Query<'w, 's, &'static PlaceLayered>,
+    crate::world::StagedHold<'w, 's>,
+    Option<Res<'w, crate::rt_shadows::RtSlottedLamps>>,
+);
+
 /// What [`shadow_lights`] hands on: the renderer's hold, the loading screen's wait, the
 /// lights shown to Bevy's culling and the idle frames ([`live`]); and the textures' inputs.
 type Outputs<'w> = (
@@ -1907,7 +1917,7 @@ fn shadow_lights(
     skinned: Query<Skinned, Without<NotShadowCaster>>,
     names: Query<&Name>,
     joints: Query<Ref<GlobalTransform>>,
-    (mut removed, every, twins, staged): (RemovedComponents<Mesh3d>, Query<EveryCaster, EveryCasterFilter>, Query<&PlaceLayered>, crate::world::StagedHold),
+    (mut removed, every, twins, staged, rt_slotted): Sweep,
     mut logged: Local<Option<Logged>>,
 ) {
     let _timed = Timed::start(0);
@@ -1957,7 +1967,10 @@ fn shadow_lights(
                     if in_view(view, place.translation(), range) {
                         quick.push((e, r));
                     }
-                } else {
+                } else if !rt_slotted.as_deref().is_some_and(|s| s.contains(e)) {
+                    // A lamp the RT shadows trace (rt_shadows.rs, their hard arm, behind its aid)
+                    // casts no ALC map: its shadow is the traced one; it fades out as any light
+                    // no longer chosen.
                     placed.push((e, r));
                 }
             }

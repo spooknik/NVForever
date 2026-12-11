@@ -419,6 +419,21 @@ between them in the original [observed: owner playtest, #2739].
     takes a multiplier of 1.0 (`ProjectileStats::fall`, the same rule as Bouncy Mult's
     0). Its flight, its reach in VATS, an NPC's throw choice and the aim of the low arc
     all use it. A Missile of 0 still flies straight.
+  - **An NPC's lobbed shot.** A Securitron's grenade launcher (`WeapNVSecuritronLauncher`,
+    max range 2,000, spread 2) fires `SecuritronGrenadeProjectile`: a Missile of speed
+    2,000, gravity 1.5, range 10,000 [observed: FalloutNV.esm WEAP/PROJ DATA]. Fired along
+    the line to its target, it falls 0.5 × 1,030 × t² below it: about 130 units at 1,000
+    units out, 500 at 2,000, so it lands well short; in the original it lands on its
+    target [observed: player report, Freeside's Securitrons in both games]. A gunman whose
+    round gravity bends (not hitscan, not a beam, PROJ gravity × the world's above 0)
+    now launches it on the low arc through its aim point: for speed v, flat distance d,
+    height h above the launch point and gravity g, tan θ = (v² − √(v⁴ − g(g d² + 2 h
+    v²))) / (g d); beyond that reach (no root), at 45° towards it. Its spread is then
+    drawn around that direction as before [design: the same solution as a scripted weapon
+    use and an NPC's grenade throw; how the original chooses its angle is not known,
+    hypothesis: the low arc]. The flight's gravity is constant and its step averages the
+    velocity over each frame, so the solved arc is the arc flown, with no drag to match.
+    Other shots still go straight along the line.
 - **Explosions.**
   - Without Alt. Trigger, the explosion goes off on impact.
   - With it, a lobber bounces (× its bouncy multiplier, else `default_bounce`) and
@@ -1245,6 +1260,10 @@ the player puts down. Code: `fnv_combat::mine` (rules), `nvf_play::mines` (in pl
   player's own mines never go off for the player. They spare the player's teammates too,
   which is a hypothesis: they are the player's side. `iProjectileMineShooterCanTrigger` is
   1 in the data, which the owner's rule overrides; what the setting does is open.
+  A creature flagged "Flies" never sets one off [documented: GECK wiki Animation Tab,
+  "floor projectiles like mines do not get triggered"]: cazadors, bloatflies, eyebots and
+  Mister Gutsies, ED-E among them, the flag read through a leveled list's pick or a "Use
+  Model/Animation" template (`Game::flies`; `functions::sets_off_mine`, #7360).
 - **Fuse** [owner 2026-10-19: the player's Explosives skill sets how long you have, about
   3 s nominal]: the PROJ timer × (0.35 + 0.65 × the Explosives of whoever set it off ÷
   100), never below `fMinesDelayMin` [design, #1659]. For the frag mine (timer 3) that is

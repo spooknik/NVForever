@@ -38,6 +38,10 @@ pub fn reset_ai(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     e.package_goal_met = false;
     e.package_reached = false;
     e.package_blocked.clear();
+    // A Dialogue package whose conversation is over may be taken up again: REPCONN's
+    // HarlandResetTrigger calls ResetAI to have Harland greet the player once more
+    // (packages.md §3, #6807).
+    e.talked_package = None;
     e.ai_reset = true;
     g.senses.looks.remove(&r);
     // A weapon use (UseWeapon) stops too [design: the page's "current AI behaviour";

@@ -116,6 +116,52 @@ print("child receipt " + json.dumps({
         # Expansion reads the parent's opt-in before inherited test aids are stripped.
         self.assertIsNone(receipt["source_home_optin"])
 
+    def test_fixture_home_is_copied_and_left_as_committed(self):
+        # #7260: a home under {repo}/tools/smoke/fixtures runs from a fresh copy in the out
+        # folder, so the run never writes into the checked-in fixture.
+        fixture = self.repo / "tools" / "smoke" / "fixtures" / "owned-home"
+        udf = fixture / UDF
+        udf.parent.mkdir(parents=True)
+        udf.write_text(OWNED_UDF, encoding="utf-8")
+        stale = self.out / "homes" / "owned-home" / "left-over.ini"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("from an earlier run", encoding="utf-8")
+        launch = self.launch({"NVFOREVER_HOME": "{repo}/tools/smoke/fixtures/owned-home"})
+        receipt = self.run_child(launch)
+        self.assertEqual(Path(receipt["home"]), self.out / "homes" / "owned-home")
+        self.assertEqual(receipt["udf"], OWNED_UDF)
+        self.assertFalse(stale.exists(), "each run starts from the fixture, not the last run's copy")
+        self.assertEqual(sorted(p.name for p in fixture.iterdir()), ["mods"])
+
+    def test_fixture_home_is_copied_once_and_shared_by_the_run(self):
+        # #7309 review: pickpocket-save-write saves into its fixture home and
+        # pickpocket-save-load, a later launch of the same run, loads that save. One copy per
+        # fixture per run, made before the first launch that uses it.
+        fixture = self.repo / "tools" / "smoke" / "fixtures" / "save-home"
+        fixture.mkdir(parents=True)
+        (fixture / "gl_plant.txt").write_text("committed", encoding="utf-8")
+        first = runner.fresh_home(str(fixture), self.env)
+        self.assertEqual(Path(first), self.out / "homes" / "save-home")
+        (Path(first) / "nvf-planted.nvfsave").write_text("written by the first launch", encoding="utf-8")
+        second = runner.fresh_home(str(fixture), self.env)
+        self.assertEqual(second, first)
+        self.assertEqual((Path(second) / "nvf-planted.nvfsave").read_text(encoding="utf-8"),
+                         "written by the first launch", "the second launch reads what the first wrote")
+        self.assertEqual(sorted(p.name for p in fixture.iterdir()), ["gl_plant.txt"])
+        # Another fixture gets its own copy; a new run (a new Env) starts afresh.
+        other = self.repo / "tools" / "smoke" / "fixtures" / "other-home"
+        other.mkdir()
+        self.assertEqual(Path(runner.fresh_home(str(other), self.env)), self.out / "homes" / "other-home")
+        rerun = runner.Env(repo=self.repo, out=self.out, exe=self.exe, data="owned data", fnvtool=None)
+        self.assertEqual(runner.fresh_home(str(fixture), rerun), first)
+        self.assertEqual(sorted(p.name for p in Path(first).iterdir()), ["gl_plant.txt"])
+
+    def test_home_outside_fixtures_is_used_as_is(self):
+        home = self.root / "player home"
+        home.mkdir()
+        self.assertEqual(runner.fresh_home(str(home), self.env), str(home))
+        self.assertFalse((self.out / "homes").exists())
+
     def assert_refused(self, name, value):
         with mock.patch.dict(os.environ):
             if value is None:

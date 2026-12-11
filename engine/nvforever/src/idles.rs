@@ -1068,6 +1068,7 @@ pub fn drive(
     mut actors: Query<Drawn>,
     held: Query<&HeldWeapon>,
     mut holds: ResMut<IdleHolds>,
+    kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -1884,9 +1885,14 @@ pub fn drive(
     let mut now: HashMap<u32, u32> = HashMap::new();
     let mut holding: HashSet<u32> = HashSet::new();
     let mut carried_off: HashSet<u32> = HashSet::new();
+    let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     for (e, v, _, idle, _, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
-        idle.0.advance(dt);
+        let actor_dt = match target_scale {
+            Some((target, scale)) if v.0 == target => dt * scale,
+            _ => dt,
+        };
+        idle.0.advance(actor_dt);
         // Held while it shows, its fade-out too (one gone is no longer `cur`).
         if let Some(p) = idle.0.cur.as_ref().filter(|p| p.holds) {
             holding.insert(v.0);

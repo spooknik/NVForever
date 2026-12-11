@@ -30,8 +30,10 @@ use std::sync::{Arc, Mutex};
 const SHADER: Handle<Shader> = uuid_handle!("f5b7a1c3-2e64-4d0e-9a38-61c0f7d25b12");
 
 pub(super) fn wanted() -> bool {
-    crate::dev_aids::var("NVF_PLAY_DEBUG_RTGI_MADE").as_deref() == Some("1")
+    crate::dev_aids::var(AID).as_deref() == Some("1")
 }
+
+const AID: &str = "NVF_PLAY_DEBUG_RTGI_MADE";
 
 // ---------------------------------------------------------------------------------------
 // The volume.
@@ -40,7 +42,7 @@ const POINTS: [u32; 3] = [3, 2, 4];
 const SPACING: f32 = 64.0;
 const OFFSET: f32 = 24.0;
 /// The light's constants of the aid alone.
-pub(super) const FIT: Fit = Fit { b: 0.25, g: 1.0, pay: 1.0, least: 0.25, pull: 0.25 };
+pub(super) const FIT: Fit = Fit { b: 0.25, g: 1.0, pay: 1.0, least: 0.25, pull: 0.25, direction: 0.0 };
 /// The points that do not count, and one that does and is black.
 pub(super) const UNSUPPORTED: [[u32; 3]; 3] = [[1, 0, 0], [0, 1, 2], [2, 1, 3]];
 const BLACK: [u32; 3] = [2, 0, 1];

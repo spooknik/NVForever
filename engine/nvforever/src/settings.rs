@@ -26,6 +26,7 @@ use crate::head_look::HeadLookSettings;
 use crate::lips::LipState;
 use crate::lod::LodState;
 use crate::nav::NavState;
+use crate::npc_diagonal::NpcDiagonalSettings;
 use crate::perf_overlay::{FpsCounter, Low};
 use crate::player_body::PlayerBody;
 use crate::sky::SkyState;
@@ -69,6 +70,7 @@ pub fn register(app: &mut App) {
     let has_lips = app.world().contains_resource::<LipState>();
     let has_heads = app.world().contains_resource::<HeadLookSettings>();
     let has_feet = app.world().contains_resource::<FootIkSettings>();
+    let has_npc_diagonal = app.world().contains_resource::<NpcDiagonalSettings>();
     let has_nav = app.world().contains_resource::<NavState>();
     let has_body = app.world().contains_resource::<PlayerBody>();
     if has_lips {
@@ -112,6 +114,21 @@ pub fn register(app: &mut App) {
                 switches: "--no-foot-ik",
                 get: |w| w.resource::<FootIkSettings>().enabled,
                 set: |w, on| w.resource_mut::<FootIkSettings>().enabled = on,
+                slider: None,
+            },
+        );
+    }
+    if has_npc_diagonal {
+        add_setting(
+            app,
+            Setting {
+                key: "npc-diagonal-movement",
+                group: GROUP_WORLD,
+                label: "NPC diagonal movement",
+                note: "On: NPCs going at an angle while facing a target turn their legs toward where they go; the upper body stays on the target. Off: their feet slide.",
+                switches: "--npc-diagonal-movement --no-npc-diagonal-movement",
+                get: |w| w.resource::<NpcDiagonalSettings>().on,
+                set: |w, on| w.resource_mut::<NpcDiagonalSettings>().on = on,
                 slider: None,
             },
         );
@@ -407,7 +424,8 @@ fn register_picture_rows(app: &mut App) {
 /// the sliders, in NVF Features › Visual Only after Camera Motion; every row but the main
 /// switch greyed while it is off (`nvf_settings_layout::NEEDS`) [design: owner 2026-12-07, #6536:
 /// that place, the main switch off by default]. A strength slider's part 0..1 is 0-200%
-/// (100% the default); Lower camera indoors' is 0-16 units.
+/// (100% the default); Lower camera indoors' is 0-16 units. Then the Detached camera's lean
+/// into starts, stops and turns, which the motion draws but which sits with that camera.
 fn register_third_motion(app: &mut App) {
     use crate::third_motion::{HeadLook, ThirdMotionSettings};
     fn motion(w: &World) -> &ThirdMotionSettings {
@@ -438,7 +456,7 @@ fn register_third_motion(app: &mut App) {
             key: "third-person-motion",
             group: GROUP_PICTURE,
             label: "Third-person body motion",
-            note: "On: in third person your body leans into a run, trails its movement, turns into diagonals and sways on quick turns, and the camera follows softly. Off by default. Visual only.",
+            note: "On: in third person your body leans into a run, trails its movement, turns into diagonals and sways on quick turns; the camera follows softly.",
             switches: "--third-person-motion --no-third-person-motion",
             get: |w| motion(w).on,
             set: |w, on| motion_mut(w).third_motion.on = on,
@@ -522,6 +540,23 @@ fn register_third_motion(app: &mut App) {
     ] {
         add_setting(app, Setting::slider(key, GROUP_PICTURE, label, note, slider));
     }
+    // The Detached camera's lean into starts, stops and turns: in Gameplay › Camera after
+    // `detached-camera-idles`, greyed while `detached-camera` is off
+    // (`nvf_settings_layout::NEEDS`), on by default; kept with the body motion it is drawn
+    // with, but needing none of its rows [design: owner 2026-12-08, #6536].
+    add_setting(
+        app,
+        Setting {
+            key: "detached-camera-lean",
+            group: GROUP_MENUS,
+            label: "Lean into starts, stops and turns",
+            note: "On: with 360-degree movement your body leans forward as you set off at a run, back as you stop, and into your turns, with your weapon away.",
+            switches: "",
+            get: |w| motion(w).accel_lean,
+            set: |w, on| motion_mut(w).third_motion.accel_lean = on,
+            slider: None,
+        },
+    );
 }
 
 /// The group the flashlight's rows register with (Tweaks › Quality of Life › Flashlight,
@@ -975,7 +1010,7 @@ fn register_counter_rows(app: &mut App) {
         row(
             "fps-counter-gpu",
             "Counter: GPU use",
-            "GPU use, read once a second: on Windows the busiest engine across programs; on Linux the whole device's, or the game's own where the driver tells; on macOS the whole GPU's.",
+            "GPU use, once a second. Windows: busiest engine of all programs. Linux: whole device, or the game alone if the driver tells. macOS: whole GPU.",
             |w| w.resource::<FpsCounter>().rows.gpu,
             |w, on| w.resource_mut::<FpsCounter>().rows.gpu = on,
         ),
@@ -1060,6 +1095,7 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("quality", "it reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI"),
     ("head-tracking", "actors' animation, not the picture"),
     ("foot-ik", "actors' animation, not the picture"),
+    ("npc-diagonal-movement", "actors' animation, not the picture"),
     ("sky-clock", "a benchmark's clock stands still"),
     ("monitor", "the window is the benchmark's own (--size)"),
     ("resolution", "the window is the benchmark's own (--size)"),
@@ -1666,6 +1702,24 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         },
     );
     nvf_play::settings::set_disabled_status(app, "latency-reduction", |w| (!crate::anti_lag::available(w)).then_some("Not on this GPU"));
+    // Deferred present (deferred_present.rs, Neon plan item 5), off by default [design: the
+    // owner, 2026-12-06: an experimental row, so the frame of input delay is the player's
+    // choice]; greyed while frame generation or latency reduction owns the present
+    // (nvf-settings-layout `NEEDS_CHOICE`/`NEEDS`), and off for those whatever the row says.
+    #[cfg(not(target_os = "android"))]
+    add_setting(
+        app,
+        Setting {
+            key: DEFERRED_PRESENT_KEY,
+            group: GROUP_GRAPHICS,
+            label: "Deferred present (experimental)",
+            note: DEFERRED_PRESENT_NOTE,
+            switches: "",
+            get: |w| w.get_resource::<crate::deferred_present::DeferredPresent>().is_some_and(|present| present.on),
+            set: |w, on| w.get_resource_or_init::<crate::deferred_present::DeferredPresent>().on = on,
+            slider: None,
+        },
+    );
     // Ambient occlusion: a list of its three choices like Sun shadows' [design, #3075:
     // \"AO's row to match ALC shadows' Off/Performance/Quality"]; the INI's older
     // on/off (1/0, true/false, on/off, yes/no) still loads, as Quality and Off.
@@ -1934,6 +1988,9 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // Read once at the start like Authored materials; the row keeps the next start's choice
     // (gpu_occlusion.rs).
     crate::gpu_occlusion::add_row(app, GROUP_GRAPHICS);
+    // The ray-traced lighting rows (#3009): read once at the start like Physical lighting, off in
+    // every preset, greyed while the device refused their feature in this run (rt_settings.rs).
+    crate::rt_settings::add_rows(app, GROUP_GRAPHICS);
     // World decal limit (#3776; decals.rs).
     crate::decals::add_row(app, GROUP_GRAPHICS);
     // #5135: eye adaptation runs under the run's Physical lighting even with the light glow
@@ -1946,6 +2003,15 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         // By the anti-tiling switch alone: it differs from where anti-tiling applies only with the test argument `--terrain-tile 0`.
         parallax_status(nvf_assets::authored::enabled(), g.is_some_and(|g| g.authored_materials), g.is_some_and(|g| g.terrain_anti_tiling))
     });
+    // #7342: the terrain parallax's depth, 0 to 200 % in steps of 10 (terrain.rs
+    // `TerrainParallaxDepth`, applied at once by `sync_parallax_depth`); greyed in the game
+    // while Terrain parallax is off or greyed (`parallax_depth_status`), in the launcher by the
+    // shared rules, which name the same three rows.
+    nvf_play::settings::set_needs_in_game(app, TERRAIN_PARALLAX_DEPTH_KEY, |w| {
+        let g = w.get_resource::<Graphics>();
+        parallax_depth_status(nvf_assets::authored::enabled(), g.is_some_and(|g| g.authored_materials), g.is_some_and(|g| g.terrain_parallax), g.is_some_and(|g| g.terrain_anti_tiling))
+    });
+    add_setting(app, Setting::slider(TERRAIN_PARALLAX_DEPTH_KEY, GROUP_GRAPHICS, "Terrain parallax depth", TERRAIN_PARALLAX_DEPTH_NOTE, parallax_depth_slider()));
     // #3032 stage 3: the light in the air's strength, 0 to 200 % in steps of 10 (greyed while
     // its switch is off: `settings_layout::NEEDS`); Sun shafts are greyed while the light is
     // wanted at a strength above 0 (they yield to it where it draws, shafts.rs): the game's page
@@ -2015,6 +2081,54 @@ pub(crate) fn parallax_status(session: bool, row: bool, anti_tiling: bool) -> Op
         (true, _) => anti_tiling.then_some(PARALLAX_ANTI_TILING),
         (false, true) => Some(PARALLAX_RESTART),
         (false, false) => Some(PARALLAX_NEEDS),
+    }
+}
+
+/// The Terrain parallax depth row's key (#7342; terrain.rs `TerrainParallaxDepth`).
+pub(crate) const TERRAIN_PARALLAX_DEPTH_KEY: &str = "terrain-parallax-depth";
+
+/// The Terrain parallax depth row's note [design, #7342]: what 100 % and 0 % are, and where
+/// the cost is: above 100 % the march takes up to twice the steps; at 0 % the materials keep
+/// the parallax pipeline, though its march stops before reading a height map (terrain.wesl
+/// `parallax_shift`: no layer with a depth), so the switch off is the free choice.
+pub(crate) const TERRAIN_PARALLAX_DEPTH_NOTE: &str = "How deep ground relief looks: 100% is each height map's own depth, 0% flat. Above 100% costs more GPU time; Terrain parallax off costs none.";
+
+/// The NEEDS words of the Terrain parallax depth row while Terrain parallax is off
+/// (nvf_settings_layout `NEEDS`).
+pub(crate) const PARALLAX_DEPTH_NEEDS: &str = "Needs Terrain Parallax.";
+
+/// The Terrain parallax depth row's availability in the game: greyed as Terrain parallax is
+/// greyed for the run's Authored materials ([`parallax_status`]'s words), then while that row
+/// is off (`parallax`), then while Terrain anti-tiling is on, in the shared rules' order
+/// (NEEDS before NEEDS_CHOICE): nothing it sets is drawn then [design, #7342].
+pub(crate) fn parallax_depth_status(session: bool, authored: bool, parallax: bool, anti_tiling: bool) -> Option<&'static str> {
+    match parallax_status(session, authored, false) {
+        Some(why) => Some(why),
+        None if !parallax => Some(PARALLAX_DEPTH_NEEDS),
+        None => anti_tiling.then_some(PARALLAX_ANTI_TILING),
+    }
+}
+
+/// The Terrain parallax depth's slider: the part factor / 2 (0..=1) in steps of 0.05 (10 %),
+/// shown as 0 to 200 %; read from and written to `TerrainParallaxDepth` (made when it is not
+/// there yet: the INI is read before every plugin's resource may exist), as
+/// [`air_strength_slider`] is [design, #7342].
+fn parallax_depth_slider() -> Slider {
+    use crate::terrain::TerrainParallaxDepth;
+    Slider {
+        get: |w| w.get_resource::<TerrainParallaxDepth>().copied().unwrap_or_default().part(),
+        set: |w, v| {
+            let next = TerrainParallaxDepth::from_part(v);
+            match w.get_resource_mut::<TerrainParallaxDepth>() {
+                Some(mut s) => {
+                    s.set_if_neq(next);
+                }
+                None => w.insert_resource(next),
+            }
+        },
+        min: 0.0,
+        step: 0.05,
+        shown: Some(TerrainParallaxDepth::shown),
     }
 }
 
@@ -2712,6 +2826,15 @@ pub(crate) const FRAME_GENERATION_NOTE: &str = "Frames made between the real one
 /// the command line's choice over the INI.
 pub(crate) const FRAME_GENERATION_SWITCHES: &str = "--frame-generation";
 
+/// The Deferred present row (`deferred_present.rs`), off by default [design: the owner,
+/// 2026-12-06: an experimental row, so the frame of input delay is the player's choice]: a
+/// thread of its own hands the finished frame to the window. Desktop only (the Android loading
+/// screen presents the window itself and would not draw while it is deferred).
+#[cfg(not(target_os = "android"))]
+pub(crate) const DEFERRED_PRESENT_KEY: &str = "deferred-present";
+#[cfg(not(target_os = "android"))]
+pub(crate) const DEFERRED_PRESENT_NOTE: &str = "On: a thread of its own hands each finished frame to the window, so the renderer does not wait for a free image. Up to one frame of delay.";
+
 /// The Generated frames row (#2317): DLSS Frame Generation's frames per real frame
 /// (`frame_gen::DlssgFrames`), dimmed unless DLSS is the Frame generation choice; 3x and 4x only
 /// where the GPU offers them (`dlss::frame_generation_max`, `DLSSGState::numFramesToGenerateMax`).
@@ -2869,8 +2992,10 @@ mod fsr_settings_tests {
     fn the_shared_rules_name_real_choices() {
         let upscalers: Vec<&str> = UPSCALERS.iter().map(|(n, _)| *n).collect();
         let frame_gen: Vec<&str> = crate::frame_gen::FrameGenKind::ALL.iter().map(|k| k.name()).collect();
+        let voice_modes = vec!["Push to Talk", "Open Mic"];
         for (row, parent, choices) in nvf_play::settings_layout::SHOWN_WITH {
             let names = match *parent {
+                "coop-voice-mode" => &voice_modes,
                 UPSCALER_KEY => &upscalers,
                 FRAME_GENERATION_KEY => &frame_gen,
                 other => panic!("{row}: a rule on {other}; name its choices here"),
@@ -3883,6 +4008,7 @@ dlss-model=Preset K
             ("terrain-height-blend", &["--graphics", "--graphics-only"]),
             ("terrain-anti-tiling", &["--graphics", "--graphics-only"]),
             ("terrain-parallax", &["--graphics-only"]),
+            (TERRAIN_PARALLAX_DEPTH_KEY, &[]),
             ("light-shafts", &["--graphics", "--graphics-only"]),
             ("heat-haze", &["--graphics-only"]),
             ("desert-haze", &["--graphics", "--graphics-only"]),
@@ -3892,6 +4018,9 @@ dlss-model=Preset K
             ("physical-pbr", &["--graphics-only"]),
             ("subsurface-scattering", &["--graphics-only"]),
             ("ssgi", &["--graphics-only"]),
+            (crate::rt_settings::BOUNCE_KEY, &["--graphics-only"]),
+            (crate::rt_settings::LOOK_KEY, &["--graphics-only"]),
+            (crate::rt_settings::LAMP_SHADOWS_KEY, &["--graphics-only"]),
             ("distant-lights", &["--graphics", "--graphics-only"]),
             (VOLUMETRIC_LIGHT_KEY, &["--graphics-only"]),
             (VOLUMETRIC_LIGHT_STRENGTH_KEY, &[]),
@@ -3934,6 +4063,26 @@ dlss-model=Preset K
             let s = settings.list()[settings.index(row).unwrap()];
             assert!(nvf_play::settings::note_switches(s.switches).contains(&"--graphics-only"), "{name} sets {row}, whose switches ({:?}) do not name --graphics-only", s.switches);
         }
+    }
+
+    /// The Deferred present row: off at the start [design: the owner, 2026-12-06: an
+    /// experimental row, so the frame of input delay is the player's choice], a switch of its
+    /// resource, and its note within the page's limit.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn deferred_present_is_off_by_default_and_switches_its_resource() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let i = row(&app, DEFERRED_PRESENT_KEY);
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.switches), (GROUP_GRAPHICS, "Deferred present (experimental)", ""));
+        assert!(DEFERRED_PRESENT_NOTE.chars().count() <= 200);
+        assert!(!(s.get)(app.world()), "off at the start");
+        (s.set)(app.world_mut(), true);
+        assert!(app.world().resource::<crate::deferred_present::DeferredPresent>().on);
+        assert!((s.get)(app.world()));
+        (s.set)(app.world_mut(), false);
+        assert!(!(s.get)(app.world()));
     }
 
     /// #3032 stage 3: the Volumetric light switch is off in a vanilla start and switches
@@ -4032,6 +4181,70 @@ dlss-model=Preset K
         let note = app.world().resource::<nvf_play::settings::Settings>().list()[i].note;
         assert!(!note.contains("original"), "the page note says what the row adds, not what the original lacks (observer check 268: it draws none)");
         assert!(note.contains("anti-tiling") && note.contains("diffuse alpha"), "{note}");
+    }
+
+    /// #7342: the Terrain parallax depth row is a slider of 0 to 200 % in steps of 10 from
+    /// 100 %, with no command-line switch and a note of two lines' worth; it sets
+    /// `TerrainParallaxDepth`; in the game it is greyed while Terrain parallax is greyed (by
+    /// this run's Authored materials, or anti-tiling) or off, with the shared rules' words in
+    /// their order, and a greyed slider is not moved.
+    #[test]
+    fn the_terrain_parallax_depth_row_scales_and_greys_with_terrain_parallax() {
+        use crate::terrain::TerrainParallaxDepth;
+        assert_eq!(parallax_depth_status(true, true, true, false), None);
+        assert_eq!(parallax_depth_status(true, false, true, false), None, "as Terrain parallax: this run's Authored materials decide");
+        assert_eq!(parallax_depth_status(true, true, false, false), Some(PARALLAX_DEPTH_NEEDS));
+        assert_eq!(parallax_depth_status(true, true, true, true), Some(PARALLAX_ANTI_TILING));
+        assert_eq!(parallax_depth_status(true, true, false, true), Some(PARALLAX_DEPTH_NEEDS), "the NEEDS words before the NEEDS_CHOICE ones");
+        assert_eq!(parallax_depth_status(false, false, true, true), Some(PARALLAX_NEEDS), "the Authored materials words first");
+        assert_eq!(parallax_depth_status(false, true, false, false), Some(PARALLAX_RESTART));
+        let shared: Vec<_> = nvf_play::settings_layout::needs(TERRAIN_PARALLAX_DEPTH_KEY).iter().map(|r| (r.parent, r.choices, r.why)).collect();
+        assert_eq!(
+            shared,
+            [("authored-materials", &[][..], PARALLAX_NEEDS), ("terrain-parallax", &[][..], PARALLAX_DEPTH_NEEDS), ("terrain-anti-tiling", &["Off"][..], PARALLAX_ANTI_TILING)],
+            "the same words and order as the shared rules"
+        );
+        assert!(TERRAIN_PARALLAX_DEPTH_NOTE.chars().count() <= 150, "two lines' worth");
+        let mut app = rows_app();
+        let (switch, i) = (row(&app, "terrain-parallax"), row(&app, TERRAIN_PARALLAX_DEPTH_KEY));
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.note, s.switches), (GROUP_GRAPHICS, "Terrain parallax depth", TERRAIN_PARALLAX_DEPTH_NOTE, ""));
+        let slider = s.slider.expect("a slider");
+        assert_eq!(nvf_play::settings::slider_values(&slider), 21, "0 % to 200 % in steps of 10 %");
+        assert_eq!((slider.text(0.0), slider.text(slider.step), slider.text(1.0)), ("0%".to_string(), "10%".to_string(), "200%".to_string()));
+        assert_eq!((slider.get)(app.world()), 0.5, "100 % by default (no resource yet: the default)");
+        let status = |app: &App| app.world().resource::<Settings>().disabled_status(app.world(), i);
+        assert!(!app.world().resource::<Graphics>().terrain_parallax);
+        assert_eq!(status(&app), Some(PARALLAX_DEPTH_NEEDS), "Terrain parallax off");
+        assert_eq!(nvf_play::settings::set_slider(app.world_mut(), i, 1.0), None, "greyed: not moved");
+        assert_eq!(nvf_play::settings::flip(app.world_mut(), switch), Some(true));
+        assert_eq!(status(&app), None);
+        assert_eq!(nvf_play::settings::set_slider(app.world_mut(), i, 1.0), Some(1.0));
+        assert_eq!(*app.world().resource::<TerrainParallaxDepth>(), TerrainParallaxDepth(2.0), "200 %");
+        assert_eq!(nvf_play::settings::set_slider(app.world_mut(), i, 0.25), Some(0.25));
+        assert_eq!(*app.world().resource::<TerrainParallaxDepth>(), TerrainParallaxDepth(0.5), "50 %");
+        app.world_mut().resource_mut::<Graphics>().terrain_anti_tiling = true;
+        assert_eq!(status(&app), Some(PARALLAX_ANTI_TILING), "greyed as Terrain parallax is");
+    }
+
+    /// #7342: the depth is kept in the INI by its key (the slider's part) and read back at the
+    /// start.
+    #[test]
+    fn the_terrain_parallax_depth_is_kept_in_the_ini() {
+        use crate::terrain::TerrainParallaxDepth;
+        let dir = std::env::temp_dir().join(format!("nvf-terrain-parallax-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        let mut app = ini_app(&path, "[Settings]\nterrain-parallax=1\nterrain-parallax-depth=0.75\n", UpscalerChoice::Off, GivenSwitches::default());
+        assert_eq!(*app.world().resource::<TerrainParallaxDepth>(), TerrainParallaxDepth(1.5), "the stored 150 %");
+        let i = row(&app, TERRAIN_PARALLAX_DEPTH_KEY);
+        nvf_play::settings::set_slider(app.world_mut(), i, 0.25);
+        let ini = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini, nvf_play::settings::SECTION, TERRAIN_PARALLAX_DEPTH_KEY), Some("0.25".to_string()), "{ini}");
+        let again = ini_app(&path, &ini, UpscalerChoice::Off, GivenSwitches::default());
+        assert_eq!(*again.world().resource::<TerrainParallaxDepth>(), TerrainParallaxDepth(0.5), "50 % at the next start");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #5135: the Eye adaptation row is greyed in the game only while neither the light glow
@@ -4731,7 +4944,7 @@ mod benchmark_tests {
             }
         }
         marked.sort_unstable();
-        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "smooth-terrain", "subsurface-scattering"]);
+        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-look", "rt-lamp-shadows", "smooth-terrain", "subsurface-scattering"]);
     }
 
     /// Only the rows a benchmark reads, and the Upscaler row's older key, reach the rows from

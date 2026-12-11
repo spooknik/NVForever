@@ -256,7 +256,7 @@ below 30).
   `LooseNVDocChairExitLeft` names an existing file; no record of `FalloutNV.esm` refers to
   either by FormID, and neither name occurs in any script.
 - Built: the furniture idles' conditions can ask the game for a quest's stage
-  (`fnv_actor::furniture::UseIdles::pick_in`, `GetStage` only), so Doc Mitchell gets up by
+  (`fnv_actor::furniture::UseIdles::pick_in`: `GetStage`, and of the actor `GetInFaction` and `GetCurrentAIProcedure`, furniture.md §3), so Doc Mitchell gets up by
   his own clip. Before, a condition on anything but the furniture's user failed and he got
   up by the plain exit.
 - Open [hypothesis needed]: *when* he gets up. In ours his package is chosen again by the
@@ -403,14 +403,31 @@ words, with where ours stands:
   The animator holds a clip's accumulation root (`Bip01`) at the identity (actors.md
   §7.2). The eating clip `SitTableChairEatA.kf` has `Bip01` as that root and no track
   for it. Under the identity, the meal lay 69 units to the side of the seated actor and
-  3 units above the floor: Lt. Hayes at Primm ate from no plate (player report). Under
-  `Bip01`'s bind in `characters\_male\skeleton.nif` (turned 90° about z, 67.8 units
-  up), the same numbers put the plate 70 units in front of him and 71 up, at the
-  table. Ours: an object whose `Prn` is the playing clip's accumulation root gets that
-  node's bind put back between the node and the object (`held_root_bind`). Mr House's
-  skeleton has an identity `Bip01`, so the chamber effects do not move. An object whose
-  `Prn` names a node the skeleton lacks logs `anim object: <model>: its parent node
-  <name> is not in the skeleton; hung from the root` (warning). Observer check 290.
+  3 units above the floor: Lt. Hayes at Primm ate from no plate (player report). #3626
+  put `Bip01`'s bind in `characters\_male\skeleton.nif` (turned 90° about z, 67.8
+  units up) back between the node and the object: the plate came 70 units in front and
+  71 up, but its root rotation was left standing, so it stood tilted 50°, and at Easy
+  Pete's booth in the Prospector Saloon it hung on its edge past the far side of the
+  table (#6944, player report "foods they are eating seems to be floating") [observed in
+  NVForever, 2026-12-08].
+  - **The clip's `Bip01 NonAccum`** [observed: `fnvtool nif decode`]: the eating clip
+    holds `Bip01 NonAccum` at a constant 36.8 units up, turned by the quaternion
+    (w 0.627, x 0.318, y −0.287, z 0.651). The meal's root rotation is exactly that
+    turn's inverse: under `Bip01 NonAccum` the plate lies flat, 41.5 units in front of
+    the actor's feet point and 92.4 above it.
+  - **Ours** (`hang_node`) [hypothesis: the object was linked to the biped's root in the
+    authoring tool, whose pose the game splits into `Bip01` and `Bip01 NonAccum`]: an
+    object whose `Prn` is the playing clip's accumulation root hangs from that root's
+    `NonAccum` child (`<root> NonAccum`), else from the root. The log names the node:
+    `anim object: … holds meshes\animobjects\aogenericmeal.nif on Bip01 NonAccum`.
+    Seen in NVForever, 2026-12-08: Easy Pete's plate lies flat on his booth table in
+    front of him (smoke `meal-flat-on-table`).
+  - Mr House's `Bip01 NonAccum` is the identity throughout `WakeUp.kf` (its keys are
+    all zero), so the chamber effects do not move.
+
+  An object whose `Prn` names a node the skeleton lacks logs `anim object: <model>: its
+  parent node <name> is not in the skeleton; hung from the root` (warning). Observer
+  check 290.
 - Not done: the player's idles (`VAOPlayerTakeReflectron`, 0x0010BAF1, gives the same
   model to `LooseVCG01PlayerTakeReflectron`, which no script or dialogue line of
   FalloutNV.esm names [observed]), the objects' own controllers, and checking against

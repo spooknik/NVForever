@@ -185,11 +185,12 @@ def with_home_writers(chosen: list, scen: list, say) -> list:
     """`chosen` with the game scenarios earlier in the file that share a chosen game
     scenario's NVFOREVER_HOME: they write the settings or the save it reads (ui-scale-write
     before ui-scale-menus), so it reads what it was written for, not what an earlier run
-    left in the home (or nothing, in a new tree). Homes under `{repo}` are fixtures kept in
-    the repository, which no scenario writes first. In the scenario file's order."""
+    left in the home (or nothing, in a new tree). Homes under `{repo}` count too: a fixture
+    home is copied once per run and shared by the run's launches (`runner.fresh_home`), so
+    pickpocket-save-load reads the save pickpocket-save-write made in this run's copy. In the
+    scenario file's order."""
     def home(s) -> str | None:
-        h = s.env.get("NVFOREVER_HOME") if s.kind == GAME else None
-        return None if h is None or h.startswith("{repo}") else h
+        return s.env.get("NVFOREVER_HOME") if s.kind == GAME else None
     names = {s.name for s in chosen}
     last: dict[str, int] = {}
     for i, s in enumerate(scen):

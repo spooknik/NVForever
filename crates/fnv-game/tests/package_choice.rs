@@ -1243,3 +1243,24 @@ fn must_reach_location_on_a_type_with_no_done_state_ends_at_arrival() {
     assert_eq!(g.package_held(l), Some("must complete"));
     assert_eq!(g.update_package(l), Some(id(P_GUARD_MUST)));
 }
+
+/// A Dialogue package whose conversation is over (`Game::let_go_talked_package`, #6807)
+/// is not chosen again while its conditions pass; once they fail the mark goes, and the
+/// package may be chosen afresh when they pass again.
+#[test]
+fn a_talked_package_is_left_out_until_its_conditions_fail() {
+    let f = fixture();
+    let actor = id(REF_J);
+    let package = id(P_PATROL_COND);
+    let mut g = game(&f, None);
+    set(&mut g, G_SWITCH, 1.0);
+    g.jip2.links.insert(actor, id(MARKER));
+    assert_eq!(g.check_package(actor, package), PackageCheck::Valid);
+    g.extra.entry(actor).or_default().talked_package = Some(package);
+    assert_eq!(g.check_package(actor, package), PackageCheck::Talked);
+    set(&mut g, G_SWITCH, 0.0);
+    assert_eq!(g.check_package(actor, package), PackageCheck::ConditionsFail);
+    assert_eq!(g.extra[&actor].talked_package, None);
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.check_package(actor, package), PackageCheck::Valid);
+}

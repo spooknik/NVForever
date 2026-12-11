@@ -285,7 +285,12 @@ foremost.
 Runtime: the pass or fail line is simply the line of the topic the actor can say
 (§4); the choice carries the tag (`Challenge`: the form, the difficulty, and the needed
 and current level taken from the line's first GetActorValue-family condition run on
-the target) [hypothesis for where the game takes the two numbers from]. Choosing a
+the target, else from the first run on Reference PlayerREF) [hypothesis for where the
+game takes the two numbers from]. Of FalloutNV.esm's 1,097 lines with KNAM, 859 test
+the skill on the target, 113 on Reference PlayerREF only (Bill Ronte's Speech 50, INFO
+0x0011C0D9) and 18 on the subject only [observed: `fnvtool dialogue lines --all`,
+#7218]; a check on the subject tests the speaker and gives no level [hypothesis: data
+mistakes; what the original shows for them is not known]. Choosing a
 Speech check's line counts Speech Successes when the player meets the level and Speech
 Failures otherwise; other skills and perks count nothing [hypothesis; misc-stats.md §3,
 observer-checks.md item 70].
@@ -516,7 +521,13 @@ A speaker **can say** a line when:
   said it (#1113); Say Once a Day stays per actor. The clock is GameDaysPassed × 24
   [design: `Game::game_hours`], which moves one per game hour as GameDaysPassed already
   grows by the fraction of the day (simulation.md §5b); that the timer runs on game time
-  at all is [hypothesis];
+  at all is [hypothesis]. A Say Once line with choices that the world cut off before the
+  player answered one (co-op: this player down, a loading screen, the player and the
+  speaker apart, combat; `ended::BROKEN`, `ended::COMBAT`) is not spent and may be said
+  again, its begin script with it [design, #7170: Sunny Smiles' Say Once greeting at
+  Ghost Town Gunfight stage 65 is the one way to stage 70]. The player leaving, or a
+  script ending the conversation, still spends it [hypothesis; observer check
+  7170-say-once-left];
 - it is the line's fixed speaker, if the line has one [documented: Category:Dialogue] —
   unless the line, or the quest the line belongs to, has a condition on the speaker
   naming who says it, which then decides
@@ -755,6 +766,14 @@ All of it is in `GameSnapshot`.
   lines, e.g. Anders' thanks in VMS46, INFO 0x00142A9C; the other 4 lines have neither
   the flag nor choices [observed: `fnvtool dialogue lines --all`]; observer check 39]. A
   conversation the end script ends some other way does not start it [design].
+- **A speaker that dies or goes during a line** (killed, disabled or deleted, as by the
+  line's own begin script) ends the conversation after that line: the line is said to its
+  end and its end result runs, then nothing more is offered (`actor_gone`, or `goodbye` for
+  a Goodbye line); between lines it ends at once, with no script [hypothesis, issue #7220:
+  Benny's INFO 0x0014785A kills him in its begin script and only its end script sets
+  `vBennySexTimer.bSexSceneDone`, which lifts the scene's MQ08AllBlackedOutISFX blackout
+  (SCPT 0x001672AF) [documented: FalloutNV.esm via `fnvtool script decompile`]; whether the
+  original says the line to its end is observer check 7220-speaker-killed-by-own-line].
 - **A chosen line with the Goodbye flag holds the player until it is said**, like the
   lines before it, and ends the conversation when it is over (`Game::finish_line`)
   [owner statement 2026-11-11, issue #2157: the last line of a conversation must hold
@@ -855,10 +874,20 @@ All of it is in `GameSnapshot`.
   [observed: FalloutNV.esm, quest VNPCFollowers: FollowersWait (Boone's 0x000B16BD, ED-E's
   0x001579BC) sets the companion's Waiting and calls EvaluatePackage in its begin script,
   FollowersFiredYes runs SetPlayerTeammate 0 and more], so the first Goodbye offered can
-  be an order. When every Goodbye offered does something, Tab leaves without choosing
-  one: a topic list is left as #1595's, a line's own choices are broken off (no line is
-  said, no script runs) [design: Tab is the way out, never an order; how the original's
-  Tab chooses among several Goodbyes is not checked]. The data [observed:
+  be an order. When every Goodbye offered does something, Tab chooses none: a topic list
+  is left as #1595's [design: Tab is the way out, never an order; how the original's
+  Tab chooses among several Goodbyes is not checked]; at a line's own choices Tab is
+  refused, as at a forced conversation's choices without a Goodbye, and the player
+  chooses (#7006) [design; observer check 298]. Breaking off there would cut the quest's
+  line: Doc Mitchell's last choices after his Pip-Boy and jumpsuit lines (INFO 0x001057E5,
+  0x001057E6) are VCG01DocMitchellTopic083, 084 and 085; 083's and 084's lines follow up
+  into the farewell INFO 0x001057E7 (Goodbye, topic VCG01DocMitchellTopic076), and 085
+  has no line of its own but shares that one (Info Connection) [observed: `fnvtool
+  dialogue lines --quest VCG01` and `dialogue topics --topic 0x0015E136`, FalloutNV.esm,
+  2026-12-09]; its begin script runs `GSDocMitchellHouseIntDoorREF.SetDestroyed 0` and its
+  end script activates the casual/hardcore message and gives the controls back
+  (`EnablePlayerControls`) [observed: `fnvtool script decompile --form 0x001057E7`].
+  Broken off, the front door stayed destroyed (no activation) and the Pip-Boy held. The data [observed:
   `fnvtool dialogue lines --topic GOODBYE`, 2026-11-23, FalloutNV.esm with its add-ons
   and Fallout 3's six masters]: 2 of FalloutNV.esm's 274 lines have no flag (Keith's
   0x0014E019, Jerry the Punk's 0x0014C483), 31 of Fallout3.esm's 861 (17 of quest
@@ -1014,6 +1043,22 @@ three references enabled, the trigger entered) the runtime plays this through: J
 Cobb's line (8.80 s, its voice file's length), Trudy's answer (3.85 s), bArgumentOver 1,
 package 0010663E chosen, the conversation ended `no_links` after 2 lines. Before this
 section StartConversation with an actor was a stub, so the argument was never heard.
+
+**When Trudy is there** (#7257) [observed: FalloutNV.esm, the same tools, `fnvtool ai
+day`/`ai show`]. The three references are placed Initially Disabled (record flags 0x0C00).
+INFO 0015F8B6 is Sunny's last line of Back in the Saddle (VCG02LastObjective), and every way
+out of her tutorial reaches it through follow-ups: declining the geckos (0010A1E2), the wells
+(0010A1E3) or the campfire (0015D980) through 0015D97C, the campfire finished (VCG03's
+0015D9BE). The only other way in is Sunny's death: her OnDeath (GSSunnySmilesScript) sets
+`VFreeformGoodsprings.bAllowEnableTrudy`, and three trigger scripts (GSSaloonExitTriggerScript,
+GSSaloonTriggerScript, SunnySmilesTriggerSCRIPT) enable the three when the player walks in.
+So a player who skips Sunny, or takes the campfire part and never brings the ingredients,
+finds no Trudy and Ghost Town Gunfight (her line 00104C54, VMS16 5) cannot start; NVForever
+keeps that rule (owner review; observer check 7257-trudy-before-sunny asks the original).
+Until `VFreeformGoodsprings.TrudyToBar` is 1 (her lines, Joe Cobb's package 0010663E) she has
+no valid package and stays where she is placed; then she keeps the bar 8-20 and is in
+GSHouseInterior01 20-8. Smoke `trudy-after-sunny-declined` and `trudy-after-sunny-night`
+play the chain by day and by night.
 
 **A Dialogue package's Say To line to another actor leads on** (issue #2229,
 `Game::say_package_line`): when the line is a Conversation line, once it ends and its

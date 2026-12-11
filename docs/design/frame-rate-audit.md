@@ -929,6 +929,13 @@ about 0.1 ms.
    - A first try without the sample mask (depth equality with the old prepass) lost the
      soft edges: grass thinned out and fence wires broke up. That is why the prepass writes
      them.
+   - The equality alone let a cut-out's clear texels through where another surface lies
+     in its plane (its depth in the prepass equals the cut-out's): the Tops' grime drips
+     drew as a black panel (#5823). The main pass now drops a fragment the prepass's mask
+     gives no sample; that fragment's depth test could only pass on such a surface, so the
+     early depth test (no depth is written) still rejects the rest before shading
+     [hypothesis: not measured; observed 2026-12-10: the Tops at night drawn whole, the
+     Prospector Saloon at noon the same to the pixel with and without the drop].
    - On Vulkan it needs the vendored naga's fix (engine/vendor/README.md, "naga"; #2413):
      upstream naga declares the sample mask output as a scalar, which Vulkan forbids, and
      Intel's shader compiler crashed on it.

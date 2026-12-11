@@ -995,7 +995,9 @@ creature_sound_survey` (FalloutNV.esm alone; `--show <CREA edid>`, `--near x,y,r
   within the sound's reach, Play At Random rolls its chance once a second, hours apply).
   Sounds with neither flag are not played.
 - **Load doors** [hypothesis]: activating a door that leads elsewhere plays its open sound
-  (DOOR `SNAM`) at the listener as the player goes through.
+  (DOOR `SNAM`) at the listener as the player goes through. A locked door the player
+  cannot open (no key, before a lockpick) plays only the lock's sound, not its open
+  sound [design, #6980: a player report heard both].
 
 ### 14.4 Shell casings
 

@@ -108,15 +108,16 @@ impl SceneStats {
 /// A material's numbers made finite, and whether one was not. A wrong cutoff is none: a surface that is
 /// broken stops light rather than letting it through.
 fn made_finite(m: &mut Material) -> bool {
-    let before = (m.cutoff, m.base, m.uv);
+    let before = (m.cutoff, m.base, m.uv, m.emission);
     if !m.cutoff.is_finite() {
         m.cutoff = 0.0;
     }
+    m.emission = m.emission.map(|c| if c.is_finite() { c.max(0.0) } else { 0.0 });
     m.base = m.base.map(|c| if c.is_finite() { c } else { 1.0 });
     if !m.uv.iter().flatten().all(|c| c.is_finite()) {
         m.uv = Material::default().uv;
     }
-    before != (m.cutoff, m.base, m.uv)
+    before != (m.cutoff, m.base, m.uv, m.emission)
 }
 
 /// The soup while it is put together.
@@ -124,6 +125,8 @@ fn made_finite(m: &mut Material) -> bool {
 struct Soup {
     tris: Vec<Corners>,
     faces: Vec<Face>,
+    /// The first triangle of each instance, in the input's order, and the end.
+    firsts: Vec<u32>,
     stats: SceneStats,
 }
 
@@ -224,6 +227,14 @@ impl<'a> Hit<'a> {
         self.scene.albedo(self.tri, self.weights, lookup)
     }
 
+    /// Explicit emission in linear units, sampled independently of the base texture.
+    pub(crate) fn emission(&self) -> V3 {
+        let m = self.material();
+        let Some(glow) = m.glow.and_then(|t| self.scene.textures.get(t)?.as_ref()) else { return V3(m.emission) };
+        let texel = glow.sample(self.scene.uv(self.face(), self.weights), Lookup::Color);
+        V3(std::array::from_fn(|k| m.emission[k] * texel[k]))
+    }
+
     /// The geometric normal on the side the ray came from.
     pub fn facing(&self) -> V3 {
         let n = self.face().normal;
@@ -250,13 +261,33 @@ impl<'a> Hit<'a> {
     }
 }
 
+/// A patch of a translucent emitting surface, expressed in the prepared scene's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmissionSample {
+    pub position: V3,
+    pub normal: V3,
+    /// The surface area represented by this sample, in squared game units.
+    pub area: f32,
+    /// Linear, alpha-weighted outgoing light before the user's emission gain.
+    pub radiance: V3,
+    pub two_sided: bool,
+}
+
+/// The live solve evaluates up to one source sample on each of its 64 lanes.
+pub const MAX_EMISSION_SAMPLES: usize = 64;
+
 /// A cell's triangles, ready for rays ([`crate::prepare`]).
 pub struct PreparedScene {
+    emission_samples: Box<[EmissionSample]>,
     bvh: Bvh,
     faces: Vec<Face>,
     materials: Vec<Material>,
     textures: Vec<Option<Sampler>>,
     stats: SceneStats,
+    /// The first triangle of each input instance (an instance left out or without triangles has as
+    /// many as the next), and the number of triangles at the end: what the RT effects take a room's
+    /// parts apart by (nvforever rt_shadows). Read by nothing that traces.
+    firsts: Vec<u32>,
 }
 
 impl PreparedScene {
@@ -281,9 +312,10 @@ impl PreparedScene {
                 return unavailable(Reason::TooMany { what: "triangles", limit });
             }
         }
-        let mut soup = Soup { tris: Vec::with_capacity(count), faces: Vec::with_capacity(count), ..Soup::default() };
+        let mut soup = Soup { tris: Vec::with_capacity(count), faces: Vec::with_capacity(count), firsts: Vec::with_capacity(instances.len() + 1), ..Soup::default() };
         for part in parts {
             go_on(cancel)?;
+            soup.firsts.push(soup.tris.len() as u32);
             match part {
                 Some((mesh, at, material)) => soup.add(mesh, &at, material, cancel)?,
                 None => soup.stats.instances += 1,
@@ -292,7 +324,7 @@ impl PreparedScene {
         let uneven = |m: &&Mesh| !m.indices.len().is_multiple_of(3) || [m.normals.len(), m.uv0.len(), m.colors.len()].iter().any(|n| *n != 0 && *n != m.positions.len());
         soup.stats.meshes = meshes.iter().filter(uneven).count();
         soup.stats.materials = materials.iter_mut().map(made_finite).filter(|wrong| *wrong).count();
-        soup.stats.unknown_textures = materials.iter().filter(|m| m.texture.is_some_and(|t| t >= textures.len())).count();
+        soup.stats.unknown_textures = materials.iter().filter(|m| [m.texture, m.glow].into_iter().flatten().any(|t| t >= textures.len())).count();
         soup.stats.missing_textures = textures.iter().filter(|t| t.is_none()).count();
         let bvh = Bvh::build(&soup.tris, threads, cancel).ok_or(Failed::Cancelled)?;
         let mut samplers = Vec::with_capacity(textures.len());
@@ -309,7 +341,41 @@ impl PreparedScene {
             bytes: bvh.bytes() + soup.faces.capacity() * size_of::<Face>() + materials.capacity() * size_of::<Material>() + held,
             ..soup.stats
         };
-        Ok(PreparedScene { bvh, faces: soup.faces, materials, textures: samplers, stats })
+        soup.firsts.push(soup.tris.len() as u32);
+        Ok(PreparedScene { bvh, faces: soup.faces, materials, textures: samplers, stats, firsts: soup.firsts, emission_samples: Box::default() })
+    }
+
+    /// Replace the independent sources without changing the acceleration structure or its bounds.
+    pub fn set_emission_samples(&mut self, samples: Vec<EmissionSample>) -> Result<(), String> {
+        if samples.len() > MAX_EMISSION_SAMPLES {
+            return Err(format!("{} emission samples exceed the limit of {MAX_EMISSION_SAMPLES}", samples.len()));
+        }
+        for s in &samples {
+            if !s.position.finite() || !(0.999..1.001).contains(&s.normal.length()) || !s.area.is_finite() || s.area <= 0.0 || !s.radiance.0.iter().all(|c| (0.0..=1.0).contains(c)) {
+                return Err("invalid translucent emission sample".into());
+            }
+        }
+        self.stats.bytes -= std::mem::size_of_val(&*self.emission_samples);
+        self.emission_samples = samples.into_boxed_slice();
+        self.stats.bytes += std::mem::size_of_val(&*self.emission_samples);
+        Ok(())
+    }
+
+    pub fn emission_samples(&self) -> &[EmissionSample] {
+        &self.emission_samples
+    }
+
+    /// Of each input instance in order, its first triangle's number, and the number of triangles last
+    /// (one more than the instances): instance `i` has the triangles `firsts[i]..firsts[i + 1]`, none
+    /// where it was left out (a mesh or material not there) or had no whole triangle.
+    pub fn instance_firsts(&self) -> &[u32] {
+        &self.firsts
+    }
+
+    /// [`PreparedScene::instance_firsts`] taken out of the scene (no copy; the scene keeps none after),
+    /// for a reader that outlives it.
+    pub fn take_instance_firsts(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.firsts)
     }
 
     pub fn stats(&self) -> SceneStats {
@@ -380,6 +446,14 @@ impl PreparedScene {
         !self.blocked(&Ray::new(from, d), 1.0 - lift(to) / d.length().max(1e-6))
     }
 
+    /// Whether nothing is in the way from a hit (leaving on the side of `n`) towards a source at no distance along
+    /// `to_source`: a directional's shadow ray (the exterior window's sun, [design] #3009), drawn out by [`lift`] at
+    /// the hit as [`PreparedScene::sees`] is, to no end. Any surface stops it, either side, as a lamp's.
+    pub fn sees_towards(&self, p: V3, n: V3, to_source: V3) -> bool {
+        let from = p + n * lift(p);
+        !self.blocked(&Ray::new(from, to_source), f32::INFINITY)
+    }
+
     /// Whether nothing is on the segment, its ends included: both are drawn out by [`lift`]. Two equal ends
     /// have nothing between them, on a surface too.
     pub fn open(&self, a: V3, b: V3) -> bool {
@@ -446,6 +520,20 @@ pub mod tests {
 
     fn down(x: f32) -> Ray {
         Ray::new(V3::new(x, 0.1, 9.0), -UP)
+    }
+
+    #[test]
+    fn replacing_area_sources_is_bounded_and_atomic() {
+        let mut w = world(&[(0.0, Material::default())], vec![]);
+        let bytes = w.stats().bytes;
+        let sample = EmissionSample { position: V3::ZERO, normal: UP, area: 1.0, radiance: V3([1.0; 3]), two_sided: false };
+        w.set_emission_samples(vec![sample]).unwrap();
+        assert_eq!(w.stats().bytes, bytes + std::mem::size_of::<EmissionSample>());
+        assert!(w.set_emission_samples(vec![sample; MAX_EMISSION_SAMPLES + 1]).is_err());
+        assert!(w.set_emission_samples(vec![EmissionSample { area: f32::NAN, ..sample }]).is_err());
+        assert_eq!(w.emission_samples(), &[sample]);
+        w.set_emission_samples(Vec::new()).unwrap();
+        assert_eq!(w.stats().bytes, bytes);
     }
 
     fn material(w: &PreparedScene, h: Option<Hit<'_>>) -> Option<u32> {
@@ -685,5 +773,21 @@ pub mod tests {
         assert!(near(h.facing(), UP) && near(h.shading(), UP));
         assert!((h.albedo(Lookup::Color)[0] - 1.0).abs() < 1e-5, "local x = -0.7, the texture's left half");
         assert!(w.transport(&Ray::new(V3::new(11.4, 0.1, -9.0), UP), 99.0).unwrap().hidden);
+    }
+
+    /// Each input instance's triangles, in order: one whose mesh is not there and one whose triangle
+    /// has no area have none, and the triangles and faces are those the scene had without the count.
+    #[test]
+    fn instance_firsts_follow_the_input() {
+        let mut flat = quad(0.0);
+        flat.positions = vec![[0.0; 3]; 4];
+        let mut s = scene(vec![(quad(1.0), SAME, Material::default()), (flat, SAME, Material::default()), (quad(2.0), SAME, Material::default())], Vec::new());
+        s.instances.insert(1, Instance { mesh: 99, material: 0, world_from_local: SAME });
+        let w = prepared(s, 1);
+        assert_eq!(w.instance_firsts(), &[0, 2, 2, 2, 4]);
+        assert_eq!(w.stats().triangles, 4);
+        let e = w.export();
+        assert_eq!(e.corners.len(), 4);
+        assert!(e.corners[..2].iter().flatten().all(|c| c.0[2] == 1.0) && e.corners[2..].iter().flatten().all(|c| c.0[2] == 2.0));
     }
 }

@@ -17,7 +17,7 @@ float 3D texture; 49, a filtering sampler. Its pipelines have the key bit
 (20). Both come from that one component, so they agree. No shader def follows from the bit: a
 material that reads the bindings pushes `NVF_RTGI_VOLUME` itself.
 
-The uniform is 80 bytes (`rtgi_volume.wesl` `NvfRtgiVolume`):
+The uniform is 112 bytes (`rtgi_volume.wesl` `NvfRtgiVolume`):
 
 | Row | xyz | w |
 |---|---|---|
@@ -25,7 +25,16 @@ The uniform is 80 bytes (`rtgi_volume.wesl` `NvfRtgiVolume`):
 | dimensions | W, H, D, the points without the shell | how far a read is moved off the surface |
 | atlas | 1 / the texture's sides | D + 2, a slab's texels along z |
 | fit | pay, least, thin | pull |
-| light | b, g, share | 0 |
+| light | b, g, share | F8 view |
+| direction | directional spill strength in x | remaining row padding |
+| physical | floor, gain (Physical lighting, `nvf_rtgi_physical`), 0 | 0 |
+
+The pronounced look experiment takes `NVF_PLAY_DEBUG_RTGI_DIRECTION` from 0 to 1 (default 0).
+[design] After fitting the room, this scales each surface's RGB bounce by its irradiance
+relative to the filtered constant RGB moment. At strength 1 the scale is bounded to
+0.5–1.5. An isotropic field keeps its irradiance exactly. This display adjustment can
+shift the sampled room's mean because the fit precedes it. Both the direct-light expression
+and the ambient-removal factor keep their fitted inputs.
 
 ## The texture
 
@@ -111,6 +120,88 @@ the reflection gate. It is always put in, and reported as installed only once th
 stored. When a line is missing or there twice, the source stays as it was and one error is logged
 (`HookState::Failed`): then no view may get a volume.
 
+## Under Physical lighting
+
+[design] Under the Physical lighting row the light loop is another text
+(`lights/display_shader.rs` `PHYSICAL_EDITS`): there is no display-value sum, and the indirect
+diffuse light is the environment cube's (`physical_ibl.rs`, the sky's or the interior's) or,
+where the fragment does not read a cube, the loop's flat ambient. The physical hook
+(`rtgi_volume/hook.rs`) replaces each line that adds such a stand-in for the room's ambient,
+kept word for word without the def, with `nvf_rtgi_physical` (`rtgi_volume.wesl`). It needs no
+ambient occlusion's names; the cube's specular line, on which the reflection gate anchors, and
+the rest of the reflections (the room fill, the metal gain) are not touched. With cube C (Bevy's,
+the diffuse colour in it), its occlusion occ, the diffuse colour a, the view's exposure X and the
+read's filtered support s:
+
+```text
+stock  = C occ
+here   = min(s / thin, 1) share
+bounce = gain E occ
+light  = mix(stock, floor stock + a bounce / X, here)      (stock exactly where here = 0)
+```
+
+E is display-linear light (what the screen shows), so it is divided by the exposure Bevy
+multiplies the whole sum by; none of the display fit's constants (b, g, pay, least, pull) are used.
+floor and gain come with the uniform's `physical` field, from the Bounce light look row's physical
+column (`rt_settings.rs` `LOOKS`) [design]: floor 0.1 in every look; gain 1 for Faithful (the
+single bounce as solved), 2 for Softer (about what further bounces would add for surfaces that
+reflect 30-50 % of the light: the geometric series 1/(1-a) sums to 1.4-2 there, an estimate, not a
+measurement) and 4 for Pronounced (a style choice). Measured in three rooms on 2026-11-28
+[observed]: at gain 1 the bounce changes the picture by 0.5-1.1 steps of 255 on average, at 3 by
+1.4-3.6, at 8 by 4.1-8.5. The developer aids `NVF_PLAY_DEBUG_RTGI_PHYSICAL_FLOOR` (0..1) and
+`NVF_PLAY_DEBUG_RTGI_PHYSICAL_GAIN` (0..8) win where set. The run says the two once at the start
+(`rtgi: under Physical lighting the bounce's gain is 4.00 (look Pronounced), floor 0.10`). The
+look's display values (fit weights, directional spill, contact rays, the Pip-Boy light's own gain)
+do not apply under Physical lighting: the gain already scales the whole bounce, the Pip-Boy
+light's with it. F8's bounce view
+shows `gain E occ`, its k view `(1 - floor) here`.
+
+The flat ambient's lines go through the same function: their light (the occlusion and the world
+view's weight already in it) is passed whole as C with an occlusion of 1, so the stock light is
+exactly the line's; the occlusion and the weight ride in a instead, so the bounce on the surface
+is the same `a occ gain E / X` as on the cube's line. F8's bounce view shows `gain E` there.
+
+Which line adds a world view's indirect diffuse light (the loop's `nvf_display` branch; the
+display-value ambient's alpha marks every world view) [design, from the patched text,
+`display_shader.rs`]. Since main's #5367 no reflection gate goes into the physical loop: the sky's
+diffuse cube stays on every surface, and a run with the reflection cube gets the reflection
+pairing (`reflection_gate.rs` `PHYSICAL_PAIR_EDITS`), which edits only the specular line. So one
+hook serves every Physical lighting run:
+
+| Fragment's view | Line | Hooked |
+|---|---|---|
+| cube (`ENVIRONMENT_MAP`) | the cube's diffuse (the sky's) | yes |
+| cube defined, none bound (`view_cubemap_index` -1) | the cube's (reads 0), then the cubeless flat ambient | the cube's only |
+| no environment map | the flat ambient (`nvf_physical_fallback_ambient`) | yes |
+
+The cubeless line is left as it is (`PHYSICAL_HOOK_EDITS`: the import, the cube's line, the flat
+ambient's, F8's views): the cube's line runs in the same fragment before it, and the bounce would
+be added twice. Bevy's `ambient_light`, which the loop still calls for its specular part in world
+views (the diffuse colour zeroed there) and whole in views with an ambient of their own (the
+minigames, which never have a volume), is not hooked. `lights.rs` makes the hook before the
+pairing: the made text is the same in either order (the pairing's anchor, the specular line, is
+not touched). The branch's earlier gated variant (the flat ambient alone, for #5131's gate, which
+gave the flat ambient to every fragment) went with that gate when main merged in (2026-12-08).
+The info line is `lights: physical RTGI volume hook installed without the reflection gate (…)`.
+
+The RT lamp shadows' hook and the bounce's contact rays (`nif_material.rs`,
+`NVF_RT_BOUNCE_CONTACT`) stay off under Physical lighting.
+
+The solve under Physical lighting is in the physical source mode (rtgi-solver.md "The physical
+source"): each lamp and the interior's directional light a surface as the physical light loop draws
+them, per unit albedo, without an ambient and without a clip, so that E is in the loop's own scale and
+the gain is 1 by construction (the look's gain on top of it is a choice of style). The entry's fit makes no constants then (b 1, g 1; none of them is read
+here) and refuses a room only for no lit surface met, nothing bounced, or a limit; live updates (lamps
+switched, the Pip-Boy light) solve in the same mode. The visit says so in one line (`rtgi entry: ...
+solved in physical mode`).
+
+Still missing [design]: window panes and emissive surfaces are no sources at their physical strength
+(an unlit surface sends the display mode's share of its own colour, the daylight through a window
+nothing); the directional is not traced (it lights every surface that faces it); the loop's Oren-Nayar
+roughness and dielectric coupling are taken as a / pi; and behind the reflection gate (authored
+reflections on) a NIF surface that is not an authored material gets no indirect light in a view with
+the reflection cube, so no bounce either (the gap above).
+
 ## The owner
 
 The main world's `RtgiRequest` says what the player's view is to have: for which place, the number
@@ -123,7 +214,10 @@ Each extraction makes a plan of it (`rtgi_volume/plan.rs`, a pure function) and 
 (`gpu.rs`), before anything is specialised:
 
 - **First bind** of a visit: only under the loading screen of a start or a travel, until it first
-  settles, and only with a world camera whose view is drawn in that frame. The screen waits for
+  settles, and only with a world camera whose view is drawn in that frame (the component changes the
+  view's layout key and every mesh pipeline key it draws, so a first binding in play would specialise
+  them again in front of the player; the entry's late admission binds its empty texture under the
+  screen for that, rtgi-entry.md). The screen waits for
   pipelines that were asked for, so those of what is loaded, in range and not culled are asked for
   while it is up. A request that comes later waits for the next visit, in the stock light. What comes into view later asks for its pipeline then and is skipped until it
   is ready, as any other.
@@ -155,7 +249,8 @@ when:
 - the fragment stage of the fullest pipeline has more sampled textures, samplers or uniform buffers
   than the device allows. That pipeline is the view's fullest layout (`fullest_view_key`, with the
   tonemapping's table, the contact shadows' uniform and the three bindings, without the light
-  volume's arrays while they are off), 2 textures, 2 samplers and 4 uniform buffers of the mesh, and
+  volume's arrays while they are off, and without the RT effects' bindings, which their own
+  admission adds: rt_shadows/admit.rs), 2 textures, 2 samplers and 4 uniform buffers of the mesh, and
   the most that a material drawn in that view has. Binding arrays count against other limits;
 - rgba16float cannot be filtered, sampled or written;
 - a side is larger than the device allows, or the texture than 32 MiB. An old and a new one may then
@@ -164,6 +259,14 @@ when:
 
 While bevy_pbr's layouts or the hook are not there yet it is asked again in the next frame. What it
 cannot promise: an allocation may still fail, which ends the game as any other.
+
+The entry ([rtgi-entry](rtgi-entry.md)) asks a first stage of it once a device, before any room is
+read (`stage_one`: the fullest layout with the light volume's arrays, the format, and the kernels' ray
+queries and limits); a bind still asks the above of its texture. Its volume comes as an ordinary
+solved request, carrying the atlas's charge on the entry's budget, which the texture's holder lets go
+after the last submission that can use it. The first bind's latch stays open through its wait, as the
+screen does not settle while it waits; a travel under the start's screen no longer closes it before
+the start settles, and another destination under the same screen opens it again.
 
 ## The check on the GPU
 

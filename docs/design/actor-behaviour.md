@@ -424,8 +424,7 @@ Step 4c, first part (2026-10-10):
   aids (`--actor-pose bind`, `--actor-pose-time`, `--actor-walk-test`,
   `--actor-turn-test`, `--actor-weapon-test`), `--no-actors`, `--npc-travel` and
   `--npc-sit` keep them too. A message box a script opens holds the game, and with it
-  the actors, until the player answers it: at the start that is "Classic Pack items
-  added to inventory." on an install with the pre-order packs (in a 100-second run
+  the actors, until the player answers it: at the start that is the Classic Pack's items-added box on an install with the pre-order packs (in a 100-second run
   that left it open the clock went from 11:53 to 11:55). Smoke test:
   `NVF_PLAY_TEST_SCRIPT_MENUS=1 … --cell Goodsprings --play --hour 11.9 --run-seconds
   100`: 25 residents, 14 packages chosen, Easy Pete's noon walk into the saloon, exit 0;
@@ -906,8 +905,10 @@ them was moving around on its own; it should stay where it is then fly off".
   put; the owner saw the ravens sit still in the game]. Test
   `a_rooted_actor_stays_where_it_is`.
 - **No collision for perched birds** [engineering choice, from the owner's wish]: a
-  rooted creature whose base has the Flies flag is in nobody's way
-  (`ActorBlocks::in_nobodys_way`): it has no block (physics.md §6.8), so the player
+  rooted creature flagged Flies is in nobody's way
+  (`ActorBlocks::in_nobodys_way`); the flag is read through its leveled list's pick and
+  its "Use Model/Animation" template (`fnv_game::Game::flies`, #7069) [hypothesis: the
+  flag goes with the Animation tab]. It has no block (physics.md §6.8), so the player
   walks through it. It keeps its hit volume, so a shot still makes it fly off (OnHit).
   Nothing in the data read says how the original keeps the player and a raven apart.
 - **Checked** [observed, `--play --cell Goodsprings --pos=-73500,2300,8800 --hour 12`,

@@ -79,7 +79,8 @@ use crate::ui_pointer::PointerState;
 use bevy::ui::{RelativeCursorPosition,UiGlobalTransform};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use fnv_sim::FormId;
-use model::{Command, MenuModel, Mode, Side};
+pub(crate) use model::Mode;
+use model::{Command, MenuModel, Side};
 use nvf_assets::GameData;
 
 /// The open menu, if any: `Some` while in `PlayState::Menu`, and while a barter menu is
@@ -303,7 +304,8 @@ fn f9_opens_nearest_container(
     let pos = space::to_game(cam.translation());
     match model::nearest_container(&sim.world, sim.refs, here.interior.map(FormId), FormId(here.world), pos) {
         Some((id, dist)) => {
-            let name = sim.base_of(id.0).and_then(|b| sim.name(b)).unwrap_or("?");
+            let name = sim.base_of(id.0).and_then(|b| sim.name(b));
+            let name = name.as_deref().unwrap_or("?");
             info!("F10: nearest container {id} ({name}) at {dist:.0} units");
             out.write(OpenContainer { container: id.0 });
         }
@@ -487,9 +489,18 @@ pub(crate) fn open_menus(
             info!("menu: barter with {merchant}: stock in {stock}, Barter skill {skill}");
             let sells = vendor_sells(script.as_deref_mut(), &mut sim, merchant);
             let barter_hidden = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.barter_hidden_for(merchant)).unwrap_or_default();
+            // Containers in its cell its Allow Sell factions own, or it owns and a script moved
+            // there (#6167); not its own still where they were placed.
+            let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
+            let also_from = model::owned_stock(&sim.world, merchant, stock, &factions);
             MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
                 if !barter_hidden.is_empty() {
                     m.set_barter_hidden(&mut sim.world, barter_hidden)?;
+                }
+                if !also_from.is_empty() {
+                    let list: Vec<String> = also_from.iter().map(|c| c.to_string()).collect();
+                    info!("barter: {merchant} also sells from {} container(s): {}", also_from.len(), list.join(", "));
+                    m.set_also_from(&mut sim.world, also_from)?;
                 }
                 if let Some(s) = sells {
                     m.set_sells(&mut sim.world, s)?;
@@ -634,6 +645,28 @@ fn release_cursor(mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>) {
     }
 }
 
+/// Whether `cmd`, about to be applied to `m`, moves items between the lists (or uses or
+/// drops them), so a companion whose inventory changed reviews his equipment when the
+/// menu closes (#6092). A click on the row already selected acts on it as `One` does
+/// (`MenuModel::apply`): a move made with the mouse counts as one made with the keys
+/// (#6940, a player's Raul did not put his armour back on after it was stored by click).
+fn command_moves_items(m: &MenuModel, cmd: Command) -> bool {
+    match cmd {
+        Command::One
+        | Command::OneSingle
+        | Command::Stack
+        | Command::TakeAll
+        | Command::StoreAll
+        | Command::Drop
+        | Command::DropSingle
+        | Command::DropStack
+        | Command::Accept
+        | Command::AmountOk => true,
+        Command::Select(side, idx) => m.quantity.is_none() && m.focus == side && m.selected[side as usize] == idx,
+        _ => false,
+    }
+}
+
 fn close_menu(
     mut commands: Commands,
     mut active: ResMut<ActiveMenu>,
@@ -661,12 +694,16 @@ fn menu_keys(
     mut fresh: ResMut<FreshMenu>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
+    book: Option<Res<crate::book_menu::BookView>>,
     mut out: MessageWriter<MenuInput>,
 ) {
     let keys = keys.snapshot();
     use KeyCode::*;
     // The press that opened the menu is not one of its keys (see [`FreshMenu`]).
-    if std::mem::take(&mut fresh.0) || tutorial.is_some_and(|view| view.owns_input) {
+    if std::mem::take(&mut fresh.0)
+        || tutorial.is_some_and(|view| view.owns_input)
+        || book.is_some_and(|view| view.owns_input)
+    {
         return;
     }
     let Some(m) = active.0.as_ref().filter(|m| m.mode != Mode::Inventory && m.quantity.is_none()) else { return };
@@ -737,7 +774,9 @@ impl WheelHold {
 }
 
 fn tutorial_on_top(script: Option<&crate::script::ScriptState>) -> bool {
-    script.and_then(|st| st.rt.as_ref()).is_some_and(|rt| rt.game.top_menu() == Some(fnv_game::game::menus::TUTORIAL))
+    script.and_then(|st| st.rt.as_ref()).is_some_and(|rt| {
+        matches!(rt.game.top_menu(), Some(fnv_game::game::menus::TUTORIAL | fnv_game::game::menus::BOOK))
+    })
 }
 
 /// Keep [`WheelHold`]: a wheel step holds (moves in the same frame do not count), the
@@ -763,6 +802,7 @@ fn wheel_hold(
 
 /// [`menu_mouse`]'s view of the item menus drawn from their files.
 type MouseTiles<'w> = (Option<Res<'w, crate::tiles::container_menu::ContainerTiles>>, Option<Res<'w, crate::tiles::barter_menu::BarterTiles>>, Option<Res<'w, crate::tiles::container_menu::TileWheelTitle>>);
+type MouseCover<'w> = (Option<Res<'w, crate::tutorial_menu::TutorialView>>, Option<Res<'w, crate::book_menu::BookView>>, Option<Res<'w, crate::script::ScriptState>>);
 
 /// The pointer selects the row it comes onto (the list's highlight follows it
 /// [documented: list_box.xml, the template's rows take the pointer]), unless the wheel
@@ -783,9 +823,12 @@ fn menu_mouse(
     (tile_menu, barter_tiles, tile_title): MouseTiles,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     mouse: Res<ButtonInput<MouseButton>>,
-    (tutorial, script): (Option<Res<crate::tutorial_menu::TutorialView>>, Option<Res<crate::script::ScriptState>>),
+    (tutorial, book, script): MouseCover,
 ) {
-    if tutorial.is_some_and(|view| view.owns_input) || tutorial_on_top(script.as_deref()) {
+    if tutorial.is_some_and(|view| view.owns_input)
+        || book.is_some_and(|view| view.owns_input)
+        || tutorial_on_top(script.as_deref())
+    {
         wheel.clear();
         moved.clear();
         return;
@@ -1415,11 +1458,20 @@ fn apply_input(
             let Some(m) = active.0.as_mut() else { return };
             // The player's tweak: the quantity to store with a companion stops at what it can
             // carry [design: docs/design/tweaks.md].
-            if let (Command::One, Mode::Container(c)) = (cmd, m.mode) {
-                let cap = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.tweaks.quantity_companion_cap && rt.game.is_teammate(c)).map(|rt| {
+            // What the command moves is judged before it applies: a click on the row already
+            // selected acts on it as `One` does (#6940).
+            let moves_items = command_moves_items(m, cmd);
+            // A teammate's Carry Weight, before every command that moves items: what the
+            // player gives it stops there, tweak or not (#7067).
+            if let (true, Mode::Container(c)) = (moves_items, m.mode) {
+                let cap = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.is_teammate(c)).map(|rt| {
                     crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value(&mut rt.game, c, fnv_game::actor_values::CARRY_WEIGHT).unwrap_or(0.0)) as f32
                 });
-                m.companion_carry = cap;
+                m.teammate_capacity = cap;
+                if matches!(cmd, Command::One | Command::Select(..)) {
+                    let tweak = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quantity_companion_cap);
+                    m.companion_carry = cap.filter(|_| tweak);
+                }
             }
             // ShowOff:OnPreActivateInventoryItem / OnPreActivateInventoryItemAlt before
             // inventory item equip/unequip/use (Enter/Space or click on the selected row).
@@ -1533,7 +1585,6 @@ fn apply_input(
             if let Some(event) = crate::ui_sounds::menu_event(cmd, &before, m, &a) {
                 sounds.write(crate::ui_sounds::UiSound { menu: crate::ui_sounds::UiMenu::of(m.mode), event });
             }
-            let moves_items = matches!(cmd, Command::One | Command::OneSingle | Command::Stack | Command::TakeAll | Command::StoreAll | Command::Drop | Command::DropSingle | Command::DropStack | Command::Accept | Command::AmountOk);
             m.moved_items |= moves_items && a.changed;
             if moves_items || a.changed {
                 if let Some(s) = m.status.as_deref().filter(|s| !s.is_empty()) {

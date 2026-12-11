@@ -591,6 +591,14 @@ impl Game<'_> {
         self.turn_on_player(actor, kind)
     }
 
+    /// The factions `merchant` is in now ([`factions_of`]) whose Allow Sell flag is set:
+    /// "vendors of the faction may sell items the faction owns" [documented: GECK
+    /// Category:Factions; docs/spec-notes/actor-behaviour.md §3]. The barter menu sells
+    /// from the containers they own beside the merchant (#6167).
+    pub fn allow_sell_factions(&self, merchant: FormId) -> Vec<FormId> {
+        factions_of(self, merchant).into_iter().filter(|&f| self.faction_flags(f) & faction_flags::ALLOW_SELL != 0).collect()
+    }
+
     /// Effective 16-bit FACT flags for `faction`, checking saved `FormChanges::faction_flags`
     /// overrides before the authored `GameData::faction_flags`.
     pub fn faction_flags(&self, faction: FormId) -> u16 {
@@ -626,7 +634,12 @@ impl Game<'_> {
             .filter(|((w, t), (d, at))| *t == FormId::PLAYER_REF && *w != FormId::PLAYER_REF && d.band == Band::Detected && now - at <= 1.0)
             .map(|((w, _), _)| *w)
             .chain(planted)
-            .filter(|&w| self.present(w) && !self.is_dead(w) && !self.extra.get(&w).is_some_and(|e| e.teammate || e.ignore_crime || e.out_cold()))
+            .filter(|&w| {
+                self.present(w)
+                    && !self.is_dead(w)
+                    && !self.has_teammate_flag(w)
+                    && !self.extra.get(&w).is_some_and(|e| e.ignore_crime || e.out_cold())
+            })
             .collect()
     }
 
@@ -639,7 +652,12 @@ impl Game<'_> {
             .iter()
             .filter(|((w, t), (d, at))| *t == FormId::PLAYER_REF && *w != FormId::PLAYER_REF && d.band == Band::Detected && now - at <= 1.0)
             .map(|((w, _), _)| *w)
-            .filter(|&w| self.present(w) && !self.is_dead(w) && self.extra.get(&w).is_some_and(|e| e.ignore_crime && !e.teammate && !e.out_cold()))
+            .filter(|&w| {
+                self.present(w)
+                    && !self.is_dead(w)
+                    && !self.has_teammate_flag(w)
+                    && self.extra.get(&w).is_some_and(|e| e.ignore_crime && !e.out_cold())
+            })
             .collect()
     }
 

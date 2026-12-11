@@ -10,6 +10,8 @@ use fnv_world::land::SIDE;
 use fnv_world::WorldIndex;
 use prepare::{Entry, RefShapes};
 
+mod travel;
+
 fn sim() -> SimState {
     let forms: &'static FormStore = Box::leak(Box::default());
     let refs: &'static RefTable = Box::leak(Box::default());
@@ -1472,6 +1474,7 @@ fn a_seamless_crossing_hands_the_player_over_and_the_place_left_stays_loaded() {
     // Through, to the arrival a little above the ground: put down on it, standing still.
     let t = staged.terrain_z(far[0], far[1]).expect("terrain at the arrival");
     let feet = here.swap_place(&mut staged, SwapArrival { feet: [far[0], far[1], t + 20.0], heading_deg: 90.0 });
+    assert_eq!(here.placed_at, Some(feet), "the crossing's arrival is where the game put the player (#6805)");
     let c = here.player.as_ref().expect("the player's character");
     assert!(c.velocity == [0.0, 0.0] && feet[2] > t && feet[2] < t + 10.0, "put down by the arrival rule: {feet:?}, terrain {t}");
     assert_eq!(here.stepper, clock, "the step clock stays with the player");
@@ -1491,4 +1494,93 @@ fn a_seamless_crossing_hands_the_player_over_and_the_place_left_stays_loaded() {
     let floor = here.terrain_z(start[0], start[1]).expect("terrain at the start");
     let c = here.player.as_ref().expect("the player's character");
     assert!(c.grounded && c.velocity == [0.0, 0.0] && back[2] > floor && back[2] < floor + 10.0, "put down on the ground by the arrival rule: {back:?}, terrain {floor}");
+}
+
+/// #6805: a character at the world origin under the terrain before the game has placed
+/// the player is left to the placement (the fall-through rule waits); once the game has
+/// put the player elsewhere, it goes back there instead of onto the origin's terrain.
+#[test]
+fn a_character_at_the_origin_waits_for_the_placement() {
+    use crate::player::{fall_rule, FallRule};
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = state(false);
+    assert_eq!(p.placed_at, None, "nothing placed in a new physics state");
+    p.load(&ctx, PhysCell::Exterior(0, 0));
+    let t = p.terrain_z(0.0, 0.0).expect("terrain at the origin");
+    p.place_player([0.0, 0.0, t - 5000.0], 0.0, 0.0);
+    let feet = p.player.as_ref().expect("a character").feet;
+    assert!(p.ready_at(feet), "its cell is in: only the placement holds the rule back");
+    assert_eq!(fall_rule(feet, p.terrain_z(feet[0], feet[1]), p.placed_at), FallRule::Stay);
+    let start = centre(0, 0);
+    p.placed_at = Some(start);
+    assert_eq!(fall_rule(feet, p.terrain_z(feet[0], feet[1]), p.placed_at), FallRule::BackToPlaced(start, t));
+}
+
+/// The panic of #6655, as it happened: an index past the end of a node array of 32767
+/// entries (`len 32767, index 32769`, parry's BVH refit while a cell was prepared).
+fn bvh_overflow() -> ! {
+    let nodes = vec![0u32; 32767];
+    let i = std::hint::black_box(32769usize);
+    std::hint::black_box(nodes[i]);
+    unreachable!("index {i} is past the end")
+}
+
+/// [`fake_cell`], but preparing the cell east of the origin panics as #6655 did.
+fn overflowing_cell(job: &Job) -> Prepared {
+    if job.cell == PhysCell::Exterior(1, 0) {
+        bvh_overflow();
+    }
+    fake_cell(job)
+}
+
+#[test]
+fn a_panic_preparing_a_cell_skips_it_and_the_loader_lives_6655() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let bad = PhysCell::Exterior(1, 0);
+    // On the loader thread.
+    let mut p = PhysState { fake: Some(overflowing_cell), loader: loader::Loader::default(), ..Default::default() };
+    p.stream(&ctx, centre(0, 0), CELLS_PER_FRAME);
+    p.finish_loading(&ctx);
+    assert!(!p.loader.is_dead(), "the loader thread survives the panic");
+    assert_eq!(p.cells.len(), 9, "every cell around is in, the bad one skipped");
+    assert!(p.cells[&bad].refs.is_empty() && p.cells[&bad].surface.is_none(), "the bad cell holds nothing");
+    assert!(!p.cells[&PhysCell::Exterior(0, 0)].refs.is_empty());
+    // The loader still serves the cells asked for later.
+    p.stream(&ctx, centre(2, 0), CELLS_PER_FRAME);
+    p.finish_loading(&ctx);
+    assert!(!p.loader.is_dead());
+    assert!(p.cells.contains_key(&PhysCell::Exterior(3, 0)));
+    // On the main thread (the player standing in the cell): skipped too, not a crash.
+    let mut q = PhysState { fake: Some(overflowing_cell), loader: loader::Loader::manual(), ..Default::default() };
+    q.load(&ctx, bad);
+    assert!(q.cells[&bad].refs.is_empty());
+}
+
+#[test]
+fn a_panic_building_smoothed_terrain_falls_back_to_the_stored_grid_6655() {
+    let heights: Vec<f32> = (0..SIDE * SIDE).map(|i| ((i % SIDE) as f32 * 0.7).sin() * 90.0 + (i / SIDE) as f32 * 4.0).collect();
+    let mut block: fnv_world::land_surface::Block = [[None; 3]; 3];
+    block[1][1] = Some(&heights);
+    let smoothed = || fnv_world::land_surface::Surface::smoothed(&block, fnv_world::land_surface::SmoothParams::DEFAULT).expect("heights");
+    assert!(smoothed().side() > SIDE, "the default surface is subdivided");
+    let params = PhysParams::default();
+    let cell = PhysCell::Exterior(0, 0);
+    // The smoothed mesh's build panics: the stored grid's goes in instead.
+    let only_stored = |s: &fnv_world::land_surface::Surface| {
+        if s.side() != SIDE {
+            bvh_overflow();
+        }
+        PreparedTerrain::from_surface(&params, (0, 0), s)
+    };
+    let (surface, terrain) = prepare::terrain_guarded(cell, smoothed(), Some(&heights), only_stored);
+    assert_eq!(surface.expect("a surface").side(), SIDE, "built on the LAND grid as stored");
+    assert!(terrain.is_some());
+    // Both panic: no ground, and no panic out of it.
+    let (surface, terrain) = prepare::terrain_guarded(cell, smoothed(), Some(&heights), |_| bvh_overflow());
+    assert!(surface.is_none() && terrain.is_none());
+    // A build that works is used as it is.
+    let (surface, terrain) = prepare::terrain_guarded(cell, smoothed(), Some(&heights), |s| PreparedTerrain::from_surface(&params, (0, 0), s));
+    assert!(surface.expect("a surface").side() > SIDE && terrain.is_some());
 }

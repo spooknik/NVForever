@@ -156,7 +156,9 @@ impl<'a> Game<'a> {
     ///    package takes over [observed: TTW's CG02AndyCutCake, Must Complete and Once
     ///    Per Day, sets the cake stage CG02 16 only from its change script, which
     ///    needs Andy to leave it once he has cut the cake; issue #2221];
-    /// 5. the conditions, with the actor as the subject.
+    /// 5. the conditions, with the actor as the subject;
+    /// 6. a Dialogue package whose conversation with the player is over is not chosen
+    ///    again while its conditions pass ([`Game::let_go_talked_package`]).
     pub fn check_package(&mut self, actor: FormId, package: FormId) -> PackageCheck {
         let Some(def) = self.package_def(&package) else { return PackageCheck::Missing };
         if self.package_clock().is_some_and(|c| !def.schedule.allows(&c)) {
@@ -182,7 +184,17 @@ impl<'a> Game<'a> {
             }
         }
         let target = self.package_target(actor, def);
-        if self.conditions_pass(&def.conditions, Some(actor), target, &format!("PACK {package}")) {
+        let pass = self.conditions_pass(&def.conditions, Some(actor), target, &format!("PACK {package}"));
+        // 6. A Dialogue package whose conversation is over is not chosen again while its
+        // conditions hold; once they fail it may be taken up afresh later
+        // ([`Game::let_go_talked_package`], #6807).
+        if let Some(e) = self.extra.get_mut(&actor).filter(|e| e.talked_package == Some(package)) {
+            if pass {
+                return PackageCheck::Talked;
+            }
+            e.talked_package = None;
+        }
+        if pass {
             PackageCheck::Valid
         } else {
             PackageCheck::ConditionsFail
@@ -343,7 +355,10 @@ impl<'a> Game<'a> {
     /// ends, and "for the duration of the package … will keep all doors in the cell locked
     /// or unlocked" [documented: GECK wiki Packages, Door Flags]. The cell is the actor's;
     /// only doors with an applicable lock (`World::lock_of`) are changed [design,
-    /// #2538]. Lock creates a local lock; Unlock changes the source [hypothesis]. The "at
+    /// #2538]. Lock and Unlock both change the source lock (`World::lock_source`), so a load
+    /// door locked from the side without its own XLOC keeps its partner's level and key
+    /// instead of gaining a keyless level-0 lock of its own [hypothesis, #2538, #7050:
+    /// capture run15b_a checked refusals and reads, not package locking]. The "at
     /// location" flags are applied as the package starts and at each periodic choice
     /// ([`Game::tick_packages`]) [design: how often the original checks is not known].
     /// Returns how many doors changed.
@@ -361,7 +376,10 @@ impl<'a> Game<'a> {
         for d in doors {
             let Some(l) = self.world.lock_of(d) else { continue };
             if locks && !l.locked {
-                changed += usize::from(self.world.lock(d, None).is_ok());
+                // The source, as `World::unlock` does; `World::lock` itself writes the
+                // reference's own lock, as script `Lock` wants (#7050).
+                let source = self.world.lock_source(d);
+                changed += usize::from(self.world.lock(source, None).is_ok());
             } else if unlocks && !locks && l.locked {
                 changed += usize::from(self.world.unlock(d).is_ok());
             }
@@ -381,6 +399,34 @@ impl<'a> Game<'a> {
         let p = self.select_package(actor);
         self.set_package(actor, p);
         self.extra.get(&actor).and_then(|e| e.current_package)
+    }
+
+    /// The player's conversation with `actor` is over: a Dialogue package of its list
+    /// that it runs is done, and the actor chooses again at once, leaving that package
+    /// out while its conditions pass, until ResetAI (`Game::check_package` item 6).
+    ///
+    /// [hypothesis, from the data: a finished package is "not immediately selected
+    /// again after being completed" (GECK wiki, Category:Packages); Camp McCarran's
+    /// V22AngelaWilliamsTalkTrigger (SCPT 0x0017B776) turns the controls off every frame
+    /// the player stands in it while Angela Williams's current package is
+    /// V22WilliamsTalkToPlayerPackage, and only her greeting (INFO 0x000F1B05) gives
+    /// them back, so the package must stop being current as her conversation ends or no
+    /// player could leave; REPCONN's HarlandResetTrigger calls ResetAI to have Harland's
+    /// Dialogue package greet again; SunnyRef ran another package after her
+    /// conversation, packages.md §3] (#6807: four players held in Camp McCarran). A
+    /// script package (AddScriptPackage) is left to its own rule (`select_package`).
+    pub(crate) fn let_go_talked_package(&mut self, actor: FormId) {
+        if !self.runs_packages() || self.is_dead(actor) {
+            return;
+        }
+        let Some(e) = self.extra.get(&actor) else { return };
+        let Some(p) = e.current_package.filter(|p| e.script_package != Some(*p)) else { return };
+        if !self.package_def(&p).is_some_and(|d| d.ty == crate::package::PackageType::Dialogue) {
+            return;
+        }
+        self.package_goal_met(actor);
+        self.extra.entry(actor).or_default().talked_package = Some(p);
+        self.evaluate_package(actor);
     }
 
     /// The actor's current package: the one last chosen, or chosen now when it never

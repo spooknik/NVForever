@@ -38,24 +38,35 @@ const OWN_ROWS: &str = "the tab's own rows";
 /// of kind `kind` (`None`: built in, by the value).
 pub(crate) fn rule_holds(rule: &menu::Rule, kind: Option<&menu::Kind>, value: &str, name: &str) -> bool {
     if !rule.choices.is_empty() {
+        if rule.choices.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            return true;
+        }
         // A switch's choices are "On" and "Off", as the game's page reads them (nvf_play
-        // settings.rs `disabled_status`); the INI keeps it as `1` or `0` (#5135: Terrain
-        // parallax while anti-tiling is off).
-        let switch = matches!(kind, Some(menu::Kind::Switch)) || (kind.is_none() && rule.choices.iter().all(|c| c == "On" || c == "Off"));
-        let name = if switch { if switch_on(value) { "On" } else { "Off" } } else { name };
-        return rule.choices.iter().any(|c| c.eq_ignore_ascii_case(name));
+        // settings.rs `disabled_status`): a switch by its kind, a built-in row whose choices are
+        // all On/Off (the INI keeps it as `1` or `0`; #5135: Terrain parallax while anti-tiling
+        // is off), or built in by its value as the game reads a switch
+        // (`nvf_settings_layout::parse_switch`: `1`, `true`, `on`, ...; #3009, the ray-traced rows
+        // that need Physical lighting off).
+        let switch = match kind {
+            Some(menu::Kind::Switch) => true,
+            None => rule.choices.iter().all(|c| c == "On" || c == "Off") || nvf_settings_layout::parse_switch(value).is_some(),
+            _ => false,
+        };
+        return switch && rule.choices.iter().any(|c| c.eq_ignore_ascii_case(if switched_on(value) { "On" } else { "Off" }));
     }
     match kind {
         Some(menu::Kind::List { choices }) => choices.first().is_none_or(|c| c.name != name),
         Some(menu::Kind::Slider { .. }) => value.parse::<f32>().is_ok_and(|v| v >= 0.5),
-        _ => switch_on(value),
+        // A switch, or a row with no kind (built in): off as the game reads a switch off (`0`,
+        // `false`, `off`, `no`: a list's Off too), or no value.
+        _ => switched_on(value),
     }
 }
 
-/// A switch's INI value on, or a row with no kind (built in): off as `0`, a list's Off, or no
-/// value.
-fn switch_on(value: &str) -> bool {
-    !(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off"))
+/// Whether a switch's (or a built-in row's) INI value `value` is on: by the game's switch parser
+/// (`nvf_settings_layout::parse_switch`), else any value but none.
+fn switched_on(value: &str) -> bool {
+    nvf_settings_layout::parse_switch(value).unwrap_or(!value.trim().is_empty())
 }
 
 pub(crate) fn with_edits(mut text: String, changes: &std::collections::BTreeMap<String, String>) -> String {
@@ -338,6 +349,8 @@ pub fn list_choices() -> HashMap<&'static str, &'static [&'static str]> {
         ("kill-camera", &["Last enemy", "Every kill", "Off"][..]),
         ("vats-style", &["Classic", "Mark and Fire"][..]),
         ("split-layout", &["Top and bottom", "Side by side"][..]),
+        // nvf-play control.rs `SneakTurn::name` (360 while sneaking, #6536).
+        ("detached-camera-sneak", &["Full", "Not with the weapon out", "Off"][..]),
         // nvf_coop::prefs::Connection::name.
         ("coop-connection", &["Automatic", "Direct only", "LAN only"][..]),
         // As the INI keeps them (`Smoothing::stored`, #2676); the engine also reads its older 1/0.
@@ -551,7 +564,7 @@ mod tests {
     #[test]
     fn list_choices_match_the_engines_names() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/nvf-play/src/");
-        for (key, file) in [("kill-camera", "kill_cam.rs"), ("vats-style", "vats_classic.rs"), ("split-layout", "split_screen.rs"), ("smooth-terrain", "smooth_terrain.rs")] {
+        for (key, file) in [("kill-camera", "kill_cam.rs"), ("vats-style", "vats_classic.rs"), ("split-layout", "split_screen.rs"), ("smooth-terrain", "smooth_terrain.rs"), ("detached-camera-sneak", "control.rs")] {
             let src = std::fs::read_to_string(format!("{root}{file}")).unwrap();
             for name in list_choices()[key] {
                 assert!(src.contains(&format!("=> \"{name}\"")), "{key}: {name} is no longer a choice in {file}");

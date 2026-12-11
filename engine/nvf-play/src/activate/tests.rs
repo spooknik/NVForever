@@ -413,6 +413,24 @@ fn a_door_sends_travel_and_a_locked_chest_to_the_lockpicking_menu() {
 }
 
 #[test]
+fn a_key_locked_load_door_sends_no_open_sound() {
+    // A load door locked to need a key, tried without it: the lockpicking menu is asked
+    // for (it says the lock needs a key) and the door's open sound is not (#6980).
+    let mut app = scene(&[(DOOR_REF, 50.0)]);
+    app.world_mut().resource_mut::<SimState>().world.lock(FormId(DOOR_REF), Some(255)).unwrap();
+    app.update();
+    press_e(&mut app);
+    assert!(drain::<TravelRequest>(&mut app).is_empty());
+    assert_eq!(drain::<crate::lockpick::OpenLockpick>(&mut app).into_iter().map(|o| o.reference).collect::<Vec<_>>(), vec![DOOR_REF]);
+    assert!(drain::<crate::world_sounds::Activated>(&mut app).is_empty());
+    // Unlocked, it takes the player through with its open sound.
+    app.world_mut().resource_mut::<SimState>().world.unlock(FormId(DOOR_REF)).unwrap();
+    press_e(&mut app);
+    assert_eq!(drain::<TravelRequest>(&mut app).len(), 1);
+    assert_eq!(drain::<crate::world_sounds::Activated>(&mut app).into_iter().map(|a| a.reference).collect::<Vec<_>>(), vec![DOOR_REF]);
+}
+
+#[test]
 fn no_target_no_activation() {
     let mut app = scene(&[]);
     press_e(&mut app);
