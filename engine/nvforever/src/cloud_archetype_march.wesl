@@ -86,10 +86,10 @@ struct CloudArchetypeUniform {
     // LAB edges (cloud_archetypes.rs `EdgeLab`; each 0 is off, the toe 0.10 the off one): x the
     // feather (feather), y the vapour (vapour), z the toe (toe); w unused (0).
     lab9: vec4<f32>,
-    // LAB: xy unused (0), z the carve's swing with the regime (carvevar), w the bulge's move of the
-    // shape lookup (shapewarp).
+    // x splits the veil from lower drift, y unused. LAB: z the carve's swing with the regime
+    // (carvevar), w the bulge's move of the shape lookup (shapewarp).
     lab10: vec4<f32>,
-    // LAB: x the coarser shape lookup's share (shapemix; 0 no read), y its scale (shapescale); zw 0.
+    // LAB: x coarser shape share (shapemix), y its scale; zw native veil UV when lab10.x is set.
     lab11: vec4<f32>,
     // LAB per-cloud range (0 every cloud alike): x varsoft; yzw unused (0).
     lab12: vec4<f32>,
@@ -116,8 +116,9 @@ struct CloudArchetypeUniform {
     lab20: vec4<f32>,
     // LAB: x the high layer's form centre for the day (0 cirrocumulus cells .. 0.5 mixed cells
     // dissolving downwind into fibres .. 1 cirrus fibres; 0 with the layer off); y underlight
-    // (0 off: `arch_under_light`); zw unused (0).
+    // (0 off: `arch_under_light`); zw native veil wind when lab10.x is set.
     lab21: vec4<f32>,
+    optics: vec4<f32>, // Linear scattering albedo in RGB, optical-depth factor in W.
 }
 
 struct ArchCloudSample {
@@ -229,8 +230,8 @@ fn arch_hg(cos_t: f32, g: f32) -> f32 {
 }
 
 // Sample the crossfaded 512×512×4 weather-archetype cloud map at world XZ with explicit mip.
-fn arch_sample_map(world_xz: vec2<f32>, mip: f32) -> vec4<f32> {
-    let uv = world_xz * vc_arch.map_xform.z + vc_arch.map_xform.xy;
+fn arch_sample_map(world_xz: vec2<f32>, mip: f32, offset: vec2<f32>) -> vec4<f32> {
+    let uv = world_xz * vc_arch.map_xform.z + offset;
     let w = vc_arch.weights;
     var acc = vec4<f32>(0.0);
     if w.x > 0.005 {
@@ -1566,6 +1567,7 @@ fn arch_eval_light(
         }
         final_lit = mix(cells_out, deck_lit, rl.overcast_w);
     }
+    final_lit *= vc_arch.optics.rgb;
     if rl.flash_peak > 1e-4 {
         // Bauer 2019 slide 40: localized 3D point-light illumination inside the storm cloud volume
         // driven solely by the live WTHR/scripted `SkyState::flash`, plus a gentle storm-deck bounce
@@ -1582,6 +1584,14 @@ fn arch_eval_light(
         return final_lit + vc_arch.flash.rgb * (local_glow + deck_bounce);
     }
     return final_lit;
+}
+
+// The high layer and veil supply analytical alpha, not the slab's extinction. Convert it
+// through transmittance so half density is sqrt(T), not half the visible result.
+fn arch_optical_alpha(alpha: f32, opacity: f32) -> f32 {
+    if opacity == 1.0 { return alpha; }
+    if opacity == 0.0 { return 0.0; }
+    return 1.0 - pow(1.0 - alpha, opacity);
 }
 
 // Analytical 8 km high-altitude feathery desert cirrus filaments (1 shell hit, zero marble curl!).
@@ -1609,14 +1619,17 @@ fn arch_eval_cirrus(
     // stay long, feathery, and straight-combed overhead.
     // A slow curl bends the filaments and breaks them into patches (straight ones read as
     // contrails) [design].
-    let c_curl = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (hit_pos.xz + vc_arch.wind.xy / 0.68) / 150000.0, 1.0).rg * 2.0 - 1.0;
-    let c_patch = smoothstep(0.35, 0.70, textureSampleLevel(vc_curl_map, vc_repeat_sampler, (hit_pos.xz + vc_arch.wind.xy / 0.68) / 310000.0 + vec2<f32>(0.37, 0.11), 2.0).r);
+    let split = vc_arch.lab10.x > 0.0;
+    let veil_wind = select(vc_arch.wind.xy, vc_arch.lab21.zw, split);
+    let c_curl = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (hit_pos.xz + veil_wind / 0.68) / 150000.0, 1.0).rg * 2.0 - 1.0;
+    let c_patch = smoothstep(0.35, 0.70, textureSampleLevel(vc_curl_map, vc_repeat_sampler, (hit_pos.xz + veil_wind / 0.68) / 310000.0 + vec2<f32>(0.37, 0.11), 2.0).r);
     // Feathery cirrus streaks sampled crisply near mip 0.5 (cirmip adjusts relative to it).
-    let m = arch_sample_map((hit_pos.xz + c_curl * (2100.0 * vc_arch.lab6.y)) * 0.68, max(mip + 0.5 + vc_arch.lab6.x, 0.0));
+    let veil_uv = select(vc_arch.map_xform.xy, vc_arch.lab11.zw, split);
+    let m = arch_sample_map((hit_pos.xz + c_curl * (2100.0 * vc_arch.lab6.y)) * 0.68, max(mip + 0.5 + vc_arch.lab6.x, 0.0), veil_uv);
     let horizon_fade = smoothstep(420000.0, 190000.0, t) * smoothstep(0.012, 0.08, dir.y);
     // Smooth quadratic feathering at low density prevents a visible contour step at the f16 cutoff.
     let soft_a = m.a * smoothstep(0.015, 0.22, m.a);
-    let alpha = clamp(soft_a * cirrus_strength * 0.56 * vc_arch.lab5.w * c_patch * horizon_fade, 0.0, 0.40);
+    let alpha = arch_optical_alpha(clamp(soft_a * cirrus_strength * 0.56 * vc_arch.lab5.w * c_patch * horizon_fade, 0.0, 0.40), vc_arch.optics.w);
     if alpha <= 1e-5 {
         return vec4<f32>(0.0);
     }
@@ -1624,7 +1637,7 @@ fn arch_eval_cirrus(
     let night_c = 1.0 - smoothstep(0.02, 0.25, vc_arch.light_dir.w);
     let moon_cirrus = 0.20 + 4.0 * pow(max(cos_t, 0.0), 3.0) + 7.5 * pow(max(cos_t, 0.0), 12.0);
     let ph_c = mix(min(ph_cirrus, 2.8), moon_cirrus, night_c);
-    var col = vc_arch.sun_color.rgb * (0.58 * ph_c) + mix(arch_sky_horizon, arch_sky_upper, 0.45) * 0.42;
+    var col = (vc_arch.sun_color.rgb * (0.58 * ph_c) + mix(arch_sky_horizon, arch_sky_upper, 0.45) * 0.42) * vc_arch.optics.rgb;
     let flash_peak = max(vc_arch.flash.r, max(vc_arch.flash.g, vc_arch.flash.b));
     if flash_peak > 1e-4 {
         let d_f = length(vc_arch.flash_pos.xyz - hit_pos);
@@ -2086,7 +2099,7 @@ fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_s
     }
     let fade_in = smoothstep(0.0, 0.05, amount);
     let horizon_fade = smoothstep(420000.0, 160000.0, t) * smoothstep(0.012, 0.08, dir.y);
-    let alpha = min((0.34 * shape + 0.03 * haze) * fade_in * horizon_fade, ARCH_HIGH_ALPHA_MAX);
+    let alpha = arch_optical_alpha(min((0.34 * shape + 0.03 * haze) * fade_in * horizon_fade, ARCH_HIGH_ALPHA_MAX), vc_arch.optics.w);
     if alpha <= 1e-5 {
         return vec4<f32>(0.0);
     }
@@ -2106,7 +2119,7 @@ fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_s
     let sky_behind = mix(arch_sky_horizon, arch_sky_upper, smoothstep(0.0, 0.55, dir.y));
     var col = vc_arch.sun_color.rgb * sun_tint * (0.50 * mix(ph_day, moon_ph, night_c))
             + sky_behind * 0.48;
-    col = max(col, sky_behind * 1.04);
+    col = max(col, sky_behind * 1.04) * vc_arch.optics.rgb;
     let flash_peak = max(vc_arch.flash.r, max(vc_arch.flash.g, vc_arch.flash.b));
     if flash_peak > 1e-4 {
         col += vc_arch.flash.rgb * 0.12;
@@ -2121,6 +2134,9 @@ fn nvf_trace_archetype_clouds(
     noise_sampler: sampler,
     sky_preset: vec2<f32>,
 ) -> ArchCloudSample {
+    if vc_arch.optics.w == 0.0 {
+        return ArchCloudSample(vec3<f32>(0.0), 1.0, -1.0);
+    }
     arch_sky_upper = arch_sky_grade(vc_arch.sky_upper.rgb, sky_preset);
     arch_sky_horizon = arch_sky_grade(vc_arch.sky_horizon.rgb, sky_preset);
     let domain_h = max(vc_arch.domain.y, 1.0);
@@ -2317,7 +2333,9 @@ fn nvf_trace_archetype_clouds(
             }
             if rho_sum > 1e-4 {
                 let lit_frac = vis_sum / rho_sum;
-                let ray_tau = clamp((rho_sum / 8.0) * air_span * 1.15e-6 * cover_gate * elev_env, 0.0, 0.14);
+                // This beam exists because of the clouds. Thin its optical depth, not just
+                // its light, so both scattering and extinction disappear with the clouds.
+                let ray_tau = clamp((rho_sum / 8.0) * air_span * 1.15e-6 * cover_gate * elev_env, 0.0, 0.14) * vc_arch.optics.w;
                 let t_air = exp(-ray_tau);
                 let phase_ray = min(arch_hg(cos_t, 0.72), 9.0) * smoothstep(0.10, 0.55, cos_t);
                 let beam_scale = mix(0.28, 1.0, smoothstep(0.02, 0.25, vc_arch.light_dir.w)) * sun_above;

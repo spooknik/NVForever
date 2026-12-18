@@ -135,6 +135,8 @@ pub struct CodemodSkyOverride {
     pub cloud_coverage: Option<f32>,
     pub cloud_opacity: Option<f32>,
     pub cloud_tint: Option<[f32; 3]>,
+    /// Only split from the legacy flat/snapshot fold when a zero-weight cloud patch occurs.
+    pub(crate) volume_clouds: Option<VolumeCloudFields>,
     /// Unified effective wind vector in game space (units/s).
     pub wind_vector_game: Option<[f32; 3]>,
     pub wind_turbulence: Option<f32>,
@@ -143,6 +145,37 @@ pub struct CodemodSkyOverride {
     pub precipitation: Option<PrecipitationSpec>,
     /// Additive linear flash light from mod `trigger-lightning` calls this frame.
     pub lightning_flash: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct VolumeCloudFields {
+    pub(crate) speed: Option<f32>,
+    pub(crate) coverage: Option<f32>,
+    pub(crate) opacity: Option<f32>,
+    pub(crate) tint: Option<[f32; 3]>,
+}
+
+impl VolumeCloudFields {
+    fn fold(&mut self, p: &WeatherLayerPatch, w: f32, m: BlendMode, base_color: [f32; 3]) {
+        fold_scalar(&mut self.speed, 1.0, p.cloud_speed, w, m);
+        fold_scalar(&mut self.coverage, 0.5, p.cloud_coverage, w, m);
+        fold_scalar(&mut self.opacity, 1.0, p.cloud_opacity, w, m);
+        fold_rgb(&mut self.tint, base_color, p.cloud_tint, w, m);
+    }
+
+    fn bounded(self) -> Self {
+        Self { speed: self.speed.map(|v| v.max(0.0)),
+            coverage: self.coverage.map(|v| v.clamp(0.0, 1.0)),
+            opacity: self.opacity.map(|v| v.clamp(0.0, 1.0)), ..self }
+    }
+}
+
+impl CodemodSkyOverride {
+    pub(crate) fn physical_cloud_fields(&self) -> VolumeCloudFields {
+        self.volume_clouds.unwrap_or(VolumeCloudFields {
+            speed: self.cloud_speed, coverage: self.cloud_coverage, opacity: self.cloud_opacity, tint: self.cloud_tint,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -291,6 +324,8 @@ pub(crate) fn fold_weather_layers(
         lightning_flash,
         ..default()
     };
+    let mut legacy_clouds = VolumeCloudFields::default();
+    let mut volume_clouds: Option<VolumeCloudFields> = None;
     for (_, entry) in ordered {
         let w = entry.spec.weight;
         let m = entry.spec.mode;
@@ -334,10 +369,15 @@ pub(crate) fn fold_weather_layers(
         fold_scalar(&mut out.fog_end, base.fog_end, p.fog_end, w, m);
         fold_scalar(&mut out.fog_density, 1.0, p.fog_density, w, m);
         fold_rgb(&mut out.fog_color, base.fog_color, p.fog_color, w, m);
-        fold_scalar(&mut out.cloud_speed, 1.0, p.cloud_speed, w, m);
-        fold_scalar(&mut out.cloud_coverage, 0.5, p.cloud_coverage, w, m);
-        fold_scalar(&mut out.cloud_opacity, 1.0, p.cloud_opacity, w, m);
-        fold_rgb(&mut out.cloud_tint, base.cloud_color, p.cloud_tint, w, m);
+        if w == 0.0 {
+            if p.cloud_speed.is_some() || p.cloud_coverage.is_some() || p.cloud_opacity.is_some() || p.cloud_tint.is_some() {
+                // Ignore the entire zero-weight operation for the volume, including presence.
+                volume_clouds.get_or_insert(legacy_clouds);
+            }
+        } else if let Some(fields) = &mut volume_clouds {
+            fields.fold(p, w, m, base.cloud_color);
+        }
+        legacy_clouds.fold(p, w, m, base.cloud_color);
         fold_vec3(&mut out.wind_vector_game, base.wind_game, p.wind_vector, w, m);
         fold_scalar(&mut out.wind_turbulence, 0.0, p.wind_turbulence, w, m);
         if let Some(precip) = p.precipitation {
@@ -369,15 +409,9 @@ pub(crate) fn fold_weather_layers(
     if let Some(ref mut v) = out.fog_density {
         *v = v.max(0.0);
     }
-    if let Some(ref mut v) = out.cloud_speed {
-        *v = v.max(0.0);
-    }
-    if let Some(ref mut v) = out.cloud_coverage {
-        *v = v.clamp(0.0, 1.0);
-    }
-    if let Some(ref mut v) = out.cloud_opacity {
-        *v = v.clamp(0.0, 1.0);
-    }
+    let VolumeCloudFields { speed, coverage, opacity, tint } = legacy_clouds.bounded();
+    (out.cloud_speed, out.cloud_coverage, out.cloud_opacity, out.cloud_tint) = (speed, coverage, opacity, tint);
+    out.volume_clouds = volume_clouds.map(VolumeCloudFields::bounded);
     if let Some(ref mut v) = out.wind_turbulence {
         *v = v.max(0.0);
     }
@@ -886,6 +920,62 @@ mod tests {
         // Removing all layers restores the empty fast path immediately.
         layers.clear();
         assert!(fold_weather_layers(&layers, VanillaWeatherBase::default(), 0.0, [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn weather_mod_cloud_coverage_fold_distinguishes_absent_zero_and_weighted() {
+        let name = LayerName::new("cover").unwrap();
+        let key = (owner("test-mod", 1), name.clone());
+        let mut layers = BTreeMap::from([(key.clone(), WeatherLayerEntry {
+            load_ordinal: 0,
+            spec: LayerMeta { name, priority: 0, weight: 1.0, mode: BlendMode::Override },
+            patch: WeatherLayerPatch { fog_start: Some(100.0), ..default() },
+        })]);
+        let folded = |layers: &BTreeMap<_, _>| fold_weather_layers(layers, VanillaWeatherBase::default(), 0.0, [0.0; 3]).unwrap();
+        let absent = folded(&layers);
+        assert_eq!((absent.cloud_coverage, absent.cloud_speed, absent.cloud_opacity, absent.cloud_tint), (None, None, None, None));
+        layers.get_mut(&key).unwrap().patch.cloud_coverage = Some(0.0);
+        assert_eq!(folded(&layers).cloud_coverage.map(f32::to_bits), Some(0.0_f32.to_bits()));
+        layers.get_mut(&key).unwrap().spec.weight = 0.5;
+        assert_eq!(folded(&layers).cloud_coverage.map(f32::to_bits), Some(0.25_f32.to_bits()));
+    }
+
+    #[test]
+    fn weather_mod_physical_fold_ignores_zero_weight_in_every_blend_mode() {
+        let name = |s| LayerName::new(s).unwrap();
+        let key = |s| (owner("test-mod", 1), name(s));
+        let layer = |s, priority, weight, mode, patch| WeatherLayerEntry {
+            load_ordinal: 0, spec: LayerMeta { name: name(s), priority, weight, mode }, patch,
+        };
+        let zero = WeatherLayerPatch {
+            cloud_speed: Some(0.0), cloud_coverage: Some(0.0), cloud_opacity: Some(0.0),
+            cloud_tint: Some(Rgb::new(0.0, 0.0, 0.0)), ..default()
+        };
+        let base = VanillaWeatherBase { cloud_color: [0.2, 0.4, 0.6], ..default() };
+        let fold = |layers: &BTreeMap<_, _>| fold_weather_layers(layers, base, 0.0, [0.0; 3]).unwrap();
+        for mode in [BlendMode::Override, BlendMode::Add, BlendMode::Multiply] {
+            let active = BTreeMap::from([
+                (key("before"), layer("before", 0, 1.0, BlendMode::Override, WeatherLayerPatch { cloud_coverage: Some(0.3), ..default() })),
+                (key("after"), layer("after", 2, 0.5, mode, WeatherLayerPatch { cloud_coverage: Some(0.4), cloud_opacity: Some(0.2), ..default() })),
+            ]);
+            for weight in [0.0, -0.0] {
+                let muted = layer("muted", 1, weight, mode, zero.clone());
+                let empty = fold(&BTreeMap::from([(key("muted"), muted.clone())]));
+                assert_eq!(empty.physical_cloud_fields(), VolumeCloudFields::default(), "{mode:?}");
+                assert_eq!((empty.cloud_speed, empty.cloud_coverage, empty.cloud_opacity, empty.cloud_tint),
+                           (Some(1.0), Some(0.5), Some(1.0), Some(base.cloud_color)), "legacy presence is unchanged");
+                let mut mixed = active.clone();
+                mixed.insert(key("muted"), muted);
+                assert_eq!(fold(&mixed).physical_cloud_fields(), fold(&active).physical_cloud_fields(), "{mode:?}");
+            }
+            let actual_zero = fold(&BTreeMap::from([(key("zero"), layer("zero", 0, 1.0, mode, zero.clone()))]));
+            let f = actual_zero.physical_cloud_fields();
+            if mode == BlendMode::Add {
+                assert_eq!((f.speed, f.coverage, f.opacity, f.tint), (Some(1.0), Some(0.5), Some(1.0), Some(base.cloud_color)));
+            } else {
+                assert_eq!((f.speed, f.coverage, f.opacity, f.tint), (Some(0.0), Some(0.0), Some(0.0), Some([0.0; 3])));
+            }
+        }
     }
 
     #[test]

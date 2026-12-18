@@ -876,8 +876,7 @@ const MARCH_SHADER_HANDLE: Handle<Shader> = uuid_handle!("e4a7c812-3f91-4b6e-9d2
 const SHADOW_SHADER_HANDLE: Handle<Shader> = uuid_handle!("b7c3e904-2d18-4f5a-8e31-9a40d6f2c1b8");
 
 /// Uniform uploaded to `@group(2) @binding(0)` of `medium_trace.wesl` (via
-/// `cloud_archetype_march.wesl`) under Physical lighting. Layout: 576 bytes (36 × vec4: 14
-/// the look's, 22 the lab's).
+/// `cloud_archetype_march.wesl`) under Physical lighting. Layout: 592 bytes (37 × vec4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 pub struct CloudArchetypeUniform {
     pub weights: Vec4,
@@ -929,9 +928,10 @@ pub struct CloudArchetypeUniform {
     pub lab8: Vec4,
     /// LAB edges ([`EdgeLab`]): x `feather`, y `vapour`, z `toe`; w unused (0).
     pub lab9: Vec4,
-    /// LAB variety: xy unused (0), z `carvevar`, w `shapewarp`.
+    /// x 1 if the veil has separate native drift (0 by default); y unused (0).
+    /// LAB variety: z `carvevar`, w `shapewarp`.
     pub lab10: Vec4,
-    /// LAB variety: x `shapemix`, y `shapescale`; zw unused (0).
+    /// LAB variety: x `shapemix`, y `shapescale`; zw the native cirrus-veil UV offset if split.
     pub lab11: Vec4,
     /// LAB per-cloud range ([`EdgeLab`]): x `varsoft`; yzw unused (0).
     pub lab12: Vec4,
@@ -960,8 +960,11 @@ pub struct CloudArchetypeUniform {
     pub lab20: Vec4,
     /// LAB: x the high layer's form centre for the day ([`high_day_terms`]: 0 cirrocumulus cells
     /// .. 0.5 mixed cells dissolving downwind into fibres .. 1 cirrus fibres; 0 with the layer
-    /// off); y `underlight` by the storm weight ([`EdgeLab::uniform_under_light`]); zw unused (0).
+    /// off); y `underlight` by the storm weight ([`EdgeLab::uniform_under_light`]); zw the
+    /// veil's native world drift when split from the lower clouds (`lab10.x`).
     pub lab21: Vec4,
+    /// Linear scattering albedo in RGB, optical-depth factor in W. One is neutral.
+    pub optics: Vec4,
 }
 
 /// LAB: look experiments without a rebuild. `NVF_CLOUD_LAB="dens=0.8,stops=2,light=1"`;
@@ -2601,7 +2604,8 @@ impl ShadowFieldKey {
                 q(u.light_dir.y, 1024.0),
                 q(u.light_dir.z, 1024.0),
                 q(u.domain.y, 1.0),
-                q(u.ground_bounce.w, 100_000.0),
+                // Explicit zero must replace any previously cached, very thin field.
+                if u.optics.w == 0.0 { -1 } else { q(u.ground_bounce.w, 100_000.0) },
                 q(u.shape.y, 1024.0),
                 q(u.shape.z, 1024.0),
                 q(u.carve.x, 1024.0),
@@ -2828,8 +2832,15 @@ impl CloudArchetypeCpuMaps {
     /// carve's own cap on the compute pool (cloud_shadows.rs), beside the game's threads. The bytes
     /// do not depend on the count.
     pub fn compose_ground_envelope(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab, max_workers: usize) -> GroundEnvelope {
+        self.compose_ground_envelope_with_opacity(weights, mean_cover, lab, max_workers, 1.0)
+    }
+
+    pub(crate) fn compose_ground_envelope_with_opacity(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab, max_workers: usize, opacity: f32) -> GroundEnvelope {
         let side = ARCHETYPE_SIZE as usize;
         let n = side * side;
+        if opacity == 0.0 {
+            return GroundEnvelope { bytes: vec![255; n], deck_opt: Vec::new(), tau: 1.0, inv_ref: 1.0, opacity };
+        }
         let cover_gain = (0.86 + 0.36 * mean_cover.clamp(0.0, 1.0)).clamp(0.86, 1.24);
         let overcast = (weights[2] + 0.85 * weights[3]).clamp(0.0, 1.0);
         let tau = 3.55 - 0.90 * overcast;
@@ -2987,7 +2998,7 @@ impl CloudArchetypeCpuMaps {
                         opt += w * (((thickness * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)) * cover_gain;
                     }
                 }
-                *slot = [(-tau * opt.clamp(0.0, 1.25)).exp().clamp(0.0, 1.0), opt - cells_opt];
+                *slot = [(-tau * opt.clamp(0.0, 1.25) * opacity).exp().clamp(0.0, 1.0), opt - cells_opt];
             }
         });
         // The pair split: the transmittance, and the deck's optical depth only when a deck layer
@@ -3020,14 +3031,14 @@ impl CloudArchetypeCpuMaps {
             let t = (raw[i] * inv_ref).clamp(0.0, 1.0);
             out[i] = (t * 255.0 + 0.5) as u8;
         }
-        GroundEnvelope { bytes: out, deck_opt, tau, inv_ref }
+        GroundEnvelope { bytes: out, deck_opt, tau, inv_ref, opacity }
     }
 }
 
 /// The ground map of the 2D maps alone ([`CloudArchetypeCpuMaps::compose_ground_envelope`]) with
 /// the parts the carved map (cloud_ground_carve.rs) builds on: the deck's optical depth per texel
 /// (empty with no deck layer in play: zero everywhere), `tau` and the overcast lift `inv_ref`, so
-/// a texel's transmittance is `clamp(exp(-tau clamp(opt, 0, 1.25)) inv_ref, 0, 1)`.
+/// a texel's transmittance is `clamp(exp(-tau clamp(opt, 0, 1.25) opacity) inv_ref, 0, 1)`.
 #[derive(Clone, Debug, Default)]
 pub struct GroundEnvelope {
     /// The map ([`ARCHETYPE_SIZE`] a side, R8: 255 clear sun).
@@ -3035,6 +3046,8 @@ pub struct GroundEnvelope {
     pub deck_opt: Vec<f32>,
     pub tau: f32,
     pub inv_ref: f32,
+    /// Snapshot of the opacity used for this envelope. `deck_opt` and `tau` are unscaled.
+    pub opacity: f32,
 }
 
 /// Bakes started in a run at most: a bake whose thread did not start or failed is started again
@@ -3478,6 +3491,48 @@ pub(crate) struct CloudAtmosphereState {
     /// The amount's target last taken ([`atmosphere_target`]), and whether it fell back to the
     /// composed mean cover; for the log [design, #5492].
     pub(crate) last_target: Option<(f32, bool)>,
+    /// The eased mod amount, also kept during release until the native amount is recovered.
+    pub(crate) mod_amount: Option<f32>,
+    /// This release step started clear, even if the eased amount crossed the draw cutoff.
+    pub(crate) clear_release_frame: bool,
+    pub(crate) optics: Vec4,
+    lower_advection: LowerAdvection,
+}
+
+/// Difference from the native advection, not from the calendar, high layer, or boil.
+#[derive(Clone, Copy, Debug, Default)]
+struct LowerAdvection {
+    last_drift: Option<[f64; 2]>,
+    drift_offset: [f64; 2],
+    seconds_offset: f64,
+}
+
+impl LowerAdvection {
+    fn advance(&mut self, drift: Option<[f64; 2]>, elapsed_secs: f64, speed: f32) {
+        let last = std::mem::replace(&mut self.last_drift, drift);
+        let rate_delta = f64::from(speed) - 1.0;
+        if rate_delta == 0.0 {
+            return;
+        }
+        if let (Some(prev), Some(now)) = (last, drift) {
+            for i in 0..2 {
+                self.drift_offset[i] += (now[i] - prev[i]) * rate_delta;
+            }
+        }
+        // Only frame time is scaled. Leave the existing native Wait/Travel jump intact.
+        self.seconds_offset += elapsed_secs * rate_delta;
+    }
+
+    fn shifted(self) -> bool {
+        self.drift_offset != [0.0; 2] || self.seconds_offset != 0.0
+    }
+
+    fn apply(self, drift: [f64; 2], secs: f64) -> ([f64; 2], f64) {
+        if !self.shifted() {
+            return (drift, secs);
+        }
+        ([drift[0] + self.drift_offset[0], drift[1] + self.drift_offset[1]], secs + self.seconds_offset)
+    }
 }
 
 impl Default for CloudAtmosphereState {
@@ -3500,6 +3555,10 @@ impl Default for CloudAtmosphereState {
             follow_secs: 0.0,
             shaped: false,
             last_target: None,
+            mod_amount: None,
+            clear_release_frame: false,
+            optics: Vec4::ONE,
+            lower_advection: LowerAdvection::default(),
         }
     }
 }
@@ -3535,7 +3594,12 @@ impl CloudAtmosphereState {
         if self.clock_source != source {
             self.clock_source = source;
             self.last_game_hours = None;
+            self.lower_advection.last_drift = None;
         }
+    }
+
+    pub(crate) fn lower_motion(&self, drift: [f64; 2], secs: f64) -> ([f64; 2], f64) {
+        self.lower_advection.apply(drift, secs)
     }
 
     pub(crate) fn step(&mut self, inp: AtmosphereInput) {
@@ -3728,21 +3792,45 @@ pub(crate) fn shaped_contributors(sky: &crate::sky::SkyState, cover: &crate::clo
     }
 }
 
-fn advance_cloud_atmosphere(
+fn cloud_optics(patch: crate::codemod_weather::VolumeCloudFields) -> Vec4 {
+    let bounded = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+    let tint = patch.tint.map_or([1.0; 3], |v| v.map(bounded));
+    let opacity = patch.opacity.map_or(1.0, bounded);
+    Vec3::from_array(tint).extend(opacity)
+}
+
+pub(crate) fn advance_cloud_atmosphere(
     sky: Option<Res<crate::sky::SkyState>>,
     cover: Option<Res<crate::cloud_shadows::CloudCoverPublished>>,
     time: Res<Time>,
     mut state: ResMut<CloudAtmosphereState>,
 ) {
-    let Some(sky) = sky else { return };
+    let Some(sky) = sky else {
+        state.lower_advection.last_drift = None;
+        state.optics = Vec4::ONE;
+        state.clear_release_frame = false;
+        return;
+    };
     let curve = fade_curve_for(&sky);
     let composed = cover.as_deref().and_then(|p| p.0.as_ref());
-    let target = composed.map(|c| atmosphere_target(&sky, c, curve));
+    let patch = sky.codemod_override.as_deref().map(|o| o.physical_cloud_fields()).unwrap_or_default();
+    state.optics = if sky.interior.is_none() { cloud_optics(patch) } else { Vec4::ONE };
+    let coverage = patch.coverage;
+    // Replace only the target of the visual fade. A composed mean can still belong to an
+    // outgoing weather; do not leave a clear release until the visual fallback can use the cover.
+    let clear_release = sky.interior.is_none() && coverage.is_none() && state.mod_amount.is_some_and(|a| a <= MIN_DRAWN_AMOUNT);
+    state.clear_release_frame = clear_release;
+    let target = coverage.map(|v| (v, false)).or_else(|| composed.and_then(|c| {
+        if clear_release && (!c.weathers.iter().flatten().any(|w| w.id == sky.weather.form_id)
+            || crate::volumetric_clouds::blend_covers(c.contributors(&sky), &c.weathers).is_none()) {
+            None
+        } else {
+            Some(atmosphere_target(&sky, c, curve))
+        }
+    }));
     let target_amount = target.map_or(state.amount, |t| t.0);
-    // One line each time the target turns to or from the composed mean outdoors (#5492: the
-    // play-test snap of a rain-to-clear fade; a frame of the old order after the fade's end).
-    // At debug level: it turns at every fade's start and end, stretched or not.
-    if let (Some((_, from_mean)), Some(c), None) = (target, composed, sky.interior.as_ref()) {
+    // One line each time the native target turns to or from the composed mean outdoors (#5492).
+    if let (None, Some((_, from_mean)), Some(c), None) = (coverage, target, composed, sky.interior.as_ref()) {
         if state.last_target.is_none_or(|(_, was)| was != from_mean) {
             let fade = if sky.look.prev.is_some() { sky.look.fade } else { 1.0 };
             let covers = c.weathers.map(|w| w.map(|w| (format!("{:08X}", w.id), w.mean)));
@@ -3762,11 +3850,13 @@ fn advance_cloud_atmosphere(
     // midnight, each taken for a 24-hour wait (#7797). A script that writes the date moves this
     // clock by whole days, and that counts as a jump, as a wait of as many days does [design].
     state.follow_clock_source(sky.clock_source());
+    let frozen_phase = crate::cloud_shadows::frozen_phase();
+    let step_motion = state.initialized && !state.was_interior && frozen_phase.is_none();
     let game_hours = sky.clock_hours();
     state.step(AtmosphereInput {
         real_secs: time.elapsed_secs_f64(),
         dt_secs: time.delta_secs(),
-        frozen_phase: crate::cloud_shadows::frozen_phase(),
+        frozen_phase,
         game_hours,
         interior: sky.interior.is_some(),
         weather_id: sky.weather.form_id,
@@ -3778,10 +3868,19 @@ fn advance_cloud_atmosphere(
         instant_changes: sky.instant_changes,
         curve,
     });
-    if sky.interior.is_none() {
-        let upper = cover.as_deref().and_then(|p| p.0.as_ref()).and_then(|c| upper_layer_presence(&c.weathers, shaped_contributors(&sky, c, curve)));
-        state.ease_upper(upper, time.delta_secs());
+    if sky.interior.is_some() {
+        state.mod_amount = None;
+        state.lower_advection.last_drift = None;
+        return;
     }
+    // A missing native target is not a completed release: don't let the fallback reveal
+    // its unmodded cover while the new cover is pending.
+    let releasing = state.mod_amount.is_some() && target.is_none_or(|(v, _)| (state.amount - v).abs() > 0.0001);
+    state.mod_amount = (coverage.is_some() || releasing).then_some(state.amount);
+    let speed = patch.speed.filter(|v| v.is_finite() && frozen_phase.is_none()).unwrap_or(1.0);
+    state.lower_advection.advance(composed.map(|c| c.drift), if step_motion { time.delta_secs_f64() } else { 0.0 }, speed);
+    let upper = composed.and_then(|c| upper_layer_presence(&c.weathers, shaped_contributors(&sky, c, curve)));
+    state.ease_upper(upper, time.delta_secs());
 }
 
 /// Exponential decay radius (game units) of a localized in-cloud lightning strike
@@ -4065,9 +4164,10 @@ fn update_cloud_archetype_uniform(
     let (day_edges, day_dens) = cloud_lab().edges.on_day(cloud_lab().dens, day_t);
     let (day_uv, day_world) = day_layout(day_t, cloud_lab().edges.daylayout);
 
-    // Continuous shared drift (1:1 with `cloud_shadows.rs`).
+    // Match the envelope and the carve's drawn coordinates; keep the veil on native drift.
     let inv_span = 1.0 / ARCHETYPE_WORLD_SPAN;
-    let drift_uv = archetype_drift_uv_at(c.drift, cloud_secs, day_uv);
+    let (lower_drift, lower_secs) = atmo.as_deref().map_or((c.drift, cloud_secs), |s| s.lower_motion(c.drift, cloud_secs));
+    let drift_uv = archetype_drift_uv_at(lower_drift, lower_secs, day_uv);
 
     let fair_share = weights.x.clamp(0.0, 1.0);
     // The Cloud height row's raise (cloud_height.rs; 0 at Default) over the lifted base.
@@ -4104,6 +4204,14 @@ fn update_cloud_archetype_uniform(
     lab8[0] = lab8[0].clamp(0.55, 2.6);
     lab8[1] = lab8[1].clamp(0.45, 1.6);
     let edges = day_edges.uniform();
+    let (mut lab10, mut lab11) = (edges[1], edges[2]);
+    let mut veil_wind = Vec2::ZERO;
+    if atmo.as_deref().is_some_and(|s| s.lower_advection.shifted()) {
+        let veil_uv = archetype_drift_uv_at(c.drift, cloud_secs, day_uv);
+        veil_wind = archetype_wind_at(c.drift, cloud_secs, day_world);
+        lab10.x = 1.0;
+        (lab11.z, lab11.w) = (veil_uv.x, veil_uv.y);
+    }
     // One line when the clouds first draw and whenever the amount has moved by more than 0.05:
     // what the weather asks for and where the map is cut for it, with the weather fade's own
     // fraction (1 with none under way) and the shaped path's curve in force (#5492). After a
@@ -4189,13 +4297,14 @@ fn update_cloud_archetype_uniform(
     // march's cut ([`drawn_share`], #5492): the march stops there, and the refined march that
     // takes over draws neither, so unfaded they went (or came) in one frame. 1 from 0.02 up.
     let share = drawn_share(amount);
+    let optics = atmo.as_deref().map_or(Vec4::ONE, |s| s.optics);
     let lab19 = day_edges.uniform_height() + Vec4::new(0.0, high_terms.x * share, high_terms.y, high_terms.z);
     // LAB deckfog in lab20.w (0 at the off value).
     let lab20 = high_l20 + Vec4::new(0.0, 0.0, 0.0, day_edges.uniform_deck_fog());
     // LAB high: the day's form (0 with the layer off); underlight in y by the storm weight
     // ([`EdgeLab::uniform_under_light`], 0 with the key at 0).
     let high_form = if high_terms.x > 0.0 { high_day_terms(lab15)[1] } else { 0.0 };
-    let lab21 = Vec4::new(high_form, day_edges.uniform_under_light(weights.w), 0.0, 0.0);
+    let lab21 = Vec4::new(high_form, day_edges.uniform_under_light(weights.w), veil_wind.x, veil_wind.y);
 
     out.active = true;
     out.archetype_array = Some(assets.archetype_array.clone());
@@ -4212,10 +4321,12 @@ fn update_cloud_archetype_uniform(
         sky_upper: sky_upper.extend(1.0),
         sky_horizon: sky_horizon.extend(cirrus_strength * share),
         // Faded in over the amounts just above the march's cut ([`drawn_share`], #5492).
-        ground_bounce: ground_bounce.extend(density_mult * day_dens * share),
+        ground_bounce: ground_bounce.extend(density_mult * day_dens * share * optics.w),
         flash: flash_rgb.extend(cloud_lab().overcast),
         flash_pos,
-        wind: archetype_wind_at(c.drift, cloud_secs, day_world).extend(cloud_lab().detmip).extend(cloud_lab().sunset * cloud_graze_fade(sun_dir.y)),
+        wind: archetype_wind_at(lower_drift, lower_secs, day_world)
+            .extend(cloud_lab().detmip)
+            .extend(cloud_lab().sunset * cloud_graze_fade(sun_dir.y)),
         shape: Vec4::new(
             1.0,
             (shape.t + cloud_lab().thr).clamp(0.02, 0.98),
@@ -4239,8 +4350,8 @@ fn update_cloud_archetype_uniform(
         lab7: Vec4::from_array(lab7),
         lab8: Vec4::from_array(lab8),
         lab9: edges[0],
-        lab10: edges[1],
-        lab11: edges[2],
+        lab10,
+        lab11,
         lab12: edges[3],
         pad13: Vec4::new(
             day_edges.uniform_soft_shade(),
@@ -4256,6 +4367,7 @@ fn update_cloud_archetype_uniform(
         lab19,
         lab20,
         lab21,
+        optics,
     };
 }
 
@@ -4762,10 +4874,10 @@ mod tests {
     }
 
     #[test]
-    fn march_shader_is_valid_wgsl_and_uniform_is_36_vec4() {
+    fn march_shader_is_valid_wgsl_and_uniform_is_37_vec4() {
         use bevy::render::render_resource::ShaderSize;
         use wgpu::naga;
-        assert_eq!(CloudArchetypeUniform::SHADER_SIZE.get(), 36 * 16);
+        assert_eq!(CloudArchetypeUniform::SHADER_SIZE.get(), 37 * 16);
         for (name, source) in [
             ("cloud_archetype_march.wesl", include_str!("cloud_archetype_march.wesl")),
             ("cloud_shadow_field.wesl", include_str!("cloud_shadow_field.wesl")),
@@ -5284,11 +5396,11 @@ mod tests {
         // highbreak at 0: the high layer's cells by the old function, behind its switch.
         assert_eq!(s.uniform_high_break(), 0.0);
         // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
-        // march, the uniform's lab21.zw unused and no lab22. The six edge keys left out of the look
+        // march and no lab22. The six edge keys left out of the look
         // are gone too, and the lattice's cells are a constant.
         let (march, field, ibl) =
             (include_str!("cloud_archetype_march.wesl"), include_str!("cloud_shadow_field.wesl"), include_str!("cloud_ibl.wesl"));
-        for gone in ["arch_rain_shafts", "arch_horizon_light", "arch_flash_glow", "lab21.z", "lab21.w", "lab22", "lab13", "lab9.w", "lab10.x", "lab10.y", "lab12.y", "lab12.z", "lab12.w", "edge.wisp", "edge.ero", "edge.wmix", "edge.mean_w"] {
+        for gone in ["arch_rain_shafts", "arch_horizon_light", "arch_flash_glow", "lab22", "lab13", "lab9.w", "lab10.y", "lab12.y", "lab12.z", "lab12.w", "edge.wisp", "edge.ero", "edge.wmix", "edge.mean_w"] {
             for (name, src) in [("march", march), ("field", field), ("ibl", ibl)] {
                 assert!(!src.contains(gone), "{name}: {gone}");
             }
@@ -6570,6 +6682,349 @@ mod tests {
         assert!(ov_min < 140, "overcast wave bellies carve valley shade (min={ov_min})");
     }
 
+    fn weather_mod_app() -> App {
+        use crate::cloud_shadows::{CloudCoverOutput, CloudCoverPublished, WeatherCover};
+        let mut sky = crate::sky::SkyState::default();
+        sky.hour = 10.5;
+        sky.weather.form_id = 1;
+        sky.weather.classification = 1;
+        let mut app = App::new();
+        app.insert_resource(sky)
+            .init_resource::<Time>()
+            .init_resource::<CloudAtmosphereState>()
+            .init_resource::<MainCloudArchetype>()
+            .insert_resource(CloudArchetypeAssets {
+                archetype_array: Handle::default(), height_lut: Handle::default(), curl_map: Handle::default(),
+                shape: Some(Handle::default()), detail: Some(Handle::default()), detail_means: [0.3, 0.6],
+            })
+            .insert_resource(CloudCoverPublished(Some(CloudCoverOutput {
+                mean_cover: 0.2, plane_height: 20_000.0, drift: [0.25, -0.125], uv_scale: Vec2::ONE,
+                weathers: [Some(WeatherCover { id: 1, mean: 0.2, shares: [0.0, 0.0, 0.0, 0.2] }), None],
+                layer_cover: [[0.0; 4]; 2], layer_weathers: [Some(1), None], settling: None, left_out: Vec::new(),
+            })))
+            .add_systems(Update, (advance_cloud_atmosphere, update_cloud_archetype_uniform).chain());
+        app
+    }
+
+    fn weather_mod_frame(app: &mut App) -> CloudAtmosphereState {
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(250));
+        app.update();
+        app.world().resource::<CloudAtmosphereState>().clone()
+    }
+
+    fn weather_mod_patch(app: &mut App, patch: Option<crate::codemod_weather::CodemodSkyOverride>) {
+        app.world_mut().resource_mut::<crate::sky::SkyState>().codemod_override = patch.map(Box::new);
+    }
+
+    #[test]
+    fn weather_mod_coverage_eases_classifies_and_keeps_the_guard_until_native_cover_returns() {
+        use crate::cloud_shadows::CloudCoverPublished;
+        use crate::codemod_weather::CodemodSkyOverride;
+        let mut app = weather_mod_app();
+        let native = weather_mod_frame(&mut app);
+        assert_eq!(native.amount.to_bits(), 0.2_f32.to_bits());
+        assert_eq!(native.mod_amount, None);
+
+        weather_mod_patch(&mut app, Some(CodemodSkyOverride { cloud_coverage: Some(0.9), ..default() }));
+        let rising = weather_mod_frame(&mut app);
+        assert!(rising.amount > native.amount && rising.amount < 0.9);
+        assert!(rising.weights[2] > native.weights[2]);
+        assert!(!rising.snapped());
+        app.world_mut().resource_mut::<crate::sky::SkyState>().instant_changes += 1;
+        let forced = weather_mod_frame(&mut app);
+        assert_eq!(forced.amount.to_bits(), 0.9_f32.to_bits());
+        assert_eq!(forced.weights, fade_weights_target(0.9, 1, None, 1.0, 0.0));
+        assert!(forced.snapped());
+
+        weather_mod_patch(&mut app, Some(CodemodSkyOverride { cloud_coverage: Some(0.0), ..default() }));
+        let falling = weather_mod_frame(&mut app);
+        assert!(falling.amount < forced.amount && falling.amount > HANDOVER_AMOUNT);
+        for _ in 0..320 {
+            weather_mod_frame(&mut app);
+        }
+        let clear = app.world().resource::<CloudAtmosphereState>().mod_amount.unwrap();
+        assert!(clear < MIN_DRAWN_AMOUNT);
+        let cover = app.world_mut().resource_mut::<CloudCoverPublished>().0.take();
+        weather_mod_patch(&mut app, None);
+        for _ in 0..3 {
+            let pending = weather_mod_frame(&mut app);
+            assert_eq!(pending.amount.to_bits(), clear.to_bits());
+            assert_eq!(pending.mod_amount, Some(clear));
+        }
+        // A published outgoing endpoint is traceable during grace, but is not the incoming cover.
+        {
+            let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
+            sky.look.prev = Some(sky.weather.clone());
+            sky.look.fade = 0.025;
+            sky.weather.form_id = 2;
+        }
+        let mut incoming = cover.unwrap();
+        let mut outgoing = incoming.clone();
+        outgoing.settling = Some((2, 1));
+        outgoing.layer_weathers = [Some(2), Some(1)];
+        outgoing.weathers = [None, incoming.weathers[0]];
+        let sky = app.world().resource::<crate::sky::SkyState>();
+        assert!(crate::volumetric_clouds::blend_covers(outgoing.contributors(sky), &outgoing.weathers).is_some());
+        app.world_mut().resource_mut::<CloudCoverPublished>().0 = Some(outgoing);
+        let pending = weather_mod_frame(&mut app);
+        assert_eq!(pending.mod_amount, Some(clear));
+        assert_eq!(pending.amount.to_bits(), clear.to_bits());
+        {
+            let mut sky = app.world_mut().resource_mut::<crate::sky::SkyState>();
+            sky.look.prev = None;
+            sky.look.fade = 1.0;
+        }
+        incoming.weathers[0].as_mut().unwrap().id = 2;
+        incoming.layer_weathers[0] = Some(2);
+        app.world_mut().resource_mut::<CloudCoverPublished>().0 = Some(incoming);
+        let released = weather_mod_frame(&mut app);
+        assert!(released.amount > MIN_DRAWN_AMOUNT && released.amount < native.amount);
+        assert!(released.clear_release_frame, "the flat hold starts even when ready cover immediately pushes the amount past its cutoff");
+        assert_eq!(released.mod_amount, Some(released.amount));
+        for _ in 0..320 {
+            weather_mod_frame(&mut app);
+        }
+        let native_again = app.world().resource::<CloudAtmosphereState>();
+        assert_eq!(native_again.mod_amount, None);
+        assert!((native_again.amount - native.amount).abs() < 0.0001);
+    }
+
+    #[test]
+    fn weather_mod_speed_moves_only_the_lower_coordinates_and_retains_phase_on_release() {
+        use crate::cloud_shadows::CloudCoverPublished;
+        use crate::codemod_weather::CodemodSkyOverride;
+        let mut app = weather_mod_app();
+        let mut native = weather_mod_app();
+        let mut last_lower = None;
+        for (frame, speed) in [Some(1.0), Some(0.0), Some(0.0), Some(2.0), None].into_iter().enumerate() {
+            weather_mod_patch(&mut app, speed.map(|cloud_speed| CodemodSkyOverride { cloud_speed: Some(cloud_speed), ..default() }));
+            let drift = [0.25 + frame as f64 * 0.03125, -0.125 - frame as f64 * 0.015625];
+            for side in [&mut app, &mut native] {
+                side.world_mut().resource_mut::<CloudCoverPublished>().0.as_mut().unwrap().drift = drift;
+                side.world_mut().resource_mut::<crate::sky::SkyState>().hour += 0.01;
+                weather_mod_frame(side);
+            }
+            let state = app.world().resource::<CloudAtmosphereState>();
+            let (lower, secs) = state.lower_motion(drift, state.cloud_secs);
+            let a = app.world().resource::<MainCloudArchetype>();
+            assert!(a.active);
+            let mut actual = a.uniform;
+            let expected = native.world().resource::<MainCloudArchetype>().uniform;
+            let sky = app.world().resource::<crate::sky::SkyState>();
+            let (uv, world) = day_layout(sky_cloud_day(sky), cloud_lab().edges.daylayout);
+            assert_eq!(actual.map_xform.xy(), archetype_drift_uv_at(lower, secs, uv));
+            assert_eq!(actual.wind.xy(), archetype_wind_at(lower, secs, world));
+            assert_eq!(expected.map_xform.xy(), archetype_drift_uv_at(drift, state.cloud_secs, uv));
+            if frame > 0 {
+                let (last_drift, last_secs): ([f64; 2], f64) = last_lower.unwrap();
+                let rate = f64::from(speed.unwrap_or(1.0));
+                assert_eq!(lower, [last_drift[0] + rate * 0.03125, last_drift[1] - rate * 0.015625]);
+                assert_eq!(secs, last_secs + rate * 0.25);
+                assert_eq!(actual.lab10.x, 1.0);
+                assert_eq!(actual.lab11.zw(), expected.map_xform.xy());
+                assert_eq!(actual.lab21.zw(), expected.wind.xy());
+            } else {
+                assert_eq!(uniform_bytes(&actual), uniform_bytes(&expected), "speed 1 is exactly native");
+            }
+            last_lower = Some((lower, secs));
+            (actual.map_xform.x, actual.map_xform.y) = (expected.map_xform.x, expected.map_xform.y);
+            (actual.wind.x, actual.wind.y) = (expected.wind.x, expected.wind.y);
+            actual.lab10.x = expected.lab10.x;
+            (actual.lab11.z, actual.lab11.w) = (expected.lab11.z, expected.lab11.w);
+            (actual.lab21.z, actual.lab21.w) = (expected.lab21.z, expected.lab21.w);
+            assert_eq!(uniform_bytes(&actual), uniform_bytes(&expected), "all other lanes, including boil, calendar and high drift");
+        }
+        // A missing cover or new clock source re-anchors the next native sample, not an
+        // enormous displacement at the current speed. Prior displacement is retained.
+        let mut state = app.world().resource::<CloudAtmosphereState>().clone();
+        let offset = state.lower_advection.drift_offset;
+        state.lower_advection.advance(None, 0.25, 0.0);
+        state.lower_advection.advance(Some([90.0, -70.0]), 0.25, 0.0);
+        assert_eq!(state.lower_advection.drift_offset, offset);
+        state.follow_clock_source(Some(42));
+        state.lower_advection.advance(Some([-800.0, 200.0]), 0.25, 2.0);
+        assert_eq!(state.lower_advection.drift_offset, offset);
+    }
+
+    #[test]
+    fn weather_mod_uses_visual_cover_and_keeps_movement_continuous_during_a_fade() {
+        use crate::cloud_shadows::{CloudCoverPublished, WeatherCover};
+        use crate::codemod_weather::CodemodSkyOverride;
+        use crate::sky::SkyState;
+        let mut app = weather_mod_app();
+        let native = weather_mod_frame(&mut app);
+        let start = [0.25, -0.125];
+        {
+            let mut sky = app.world_mut().resource_mut::<SkyState>();
+            // Gameplay's fade is already over. Only the picture still has an outgoing weather.
+            sky.look.prev = Some(sky.weather.clone());
+            sky.look.fade = 0.025;
+            sky.weather.form_id = 2;
+            sky.weather.classification = 4;
+        }
+        {
+            let mut pub_cover = app.world_mut().resource_mut::<CloudCoverPublished>();
+            let c = pub_cover.0.as_mut().unwrap();
+            c.settling = Some((2, 1));
+            c.layer_weathers = [Some(2), Some(1)];
+            c.weathers = [None, c.weathers[0]];
+            c.mean_cover = 0.375; // Deliberately different from the held outgoing cover.
+        }
+        let held = weather_mod_frame(&mut app);
+        assert_eq!(held.last_target, Some((native.amount, false)));
+        assert!(!held.snapped());
+
+        weather_mod_patch(&mut app, Some(CodemodSkyOverride { cloud_coverage: Some(0.9), cloud_speed: Some(0.0), ..default() }));
+        let reversed_drift = [start[0] - 0.0625, start[1] + 0.03125];
+        app.world_mut().resource_mut::<CloudCoverPublished>().0.as_mut().unwrap().drift = reversed_drift;
+        let frozen = weather_mod_frame(&mut app);
+        assert_eq!(frozen.last_target, Some((0.9, false)));
+        assert!(frozen.amount > held.amount && frozen.amount < 0.9);
+        assert_eq!(frozen.lower_motion(reversed_drift, frozen.cloud_secs), (start, held.cloud_secs));
+
+        // The frame is frozen by speed, not the native jump for an explicit clock change.
+        app.world_mut().resource_mut::<SkyState>().hour += 1.0;
+        let waited = weather_mod_frame(&mut app);
+        assert!(waited.snapped_by_change());
+        assert_eq!(waited.lower_motion(reversed_drift, waited.cloud_secs), (start, held.cloud_secs + GAME_HOUR_TO_CLOUD_SECS));
+
+        let mut cover = app.world_mut().resource_mut::<CloudCoverPublished>().0.take().unwrap();
+        weather_mod_patch(&mut app, None);
+        let pending = weather_mod_frame(&mut app);
+        assert_eq!(pending.mod_amount, Some(waited.amount));
+        assert_eq!(pending.amount.to_bits(), waited.amount.to_bits());
+        app.world_mut().resource_mut::<SkyState>().look.fade = 0.5;
+        cover.settling = None;
+        app.world_mut().resource_mut::<CloudCoverPublished>().0 = Some(cover);
+        let from_mean = weather_mod_frame(&mut app);
+        assert_eq!(from_mean.last_target, Some((0.375, true)));
+        assert!(from_mean.mod_amount.is_some() && from_mean.amount < pending.amount);
+
+        app.world_mut().resource_mut::<CloudCoverPublished>().0.as_mut().unwrap().weathers[0] =
+            Some(WeatherCover { id: 2, mean: 0.8, shares: [0.8, 0.0, 0.0, 0.0] });
+        let live = weather_mod_frame(&mut app);
+        assert_eq!(live.last_target, Some((0.5, false)));
+        assert_eq!(live.lower_advection.drift_offset, frozen.lower_advection.drift_offset);
+    }
+
+    #[test]
+    fn weather_mod_optics_respect_neutral_and_clear_endpoints_without_changing_cloud_kind() {
+        use crate::codemod_weather::CodemodSkyOverride;
+        let mut app = weather_mod_app();
+        weather_mod_frame(&mut app);
+        let native = app.world().resource::<MainCloudArchetype>().uniform;
+        for (opacity, tint, expected) in [(1.0, [1.0; 3], Vec4::ONE), (0.5, [2.0, 0.5, -1.0], Vec4::new(1.0, 0.5, 0.0, 0.5)), (0.0, [1.0; 3], Vec4::new(1.0, 1.0, 1.0, 0.0))] {
+            weather_mod_patch(&mut app, Some(CodemodSkyOverride { cloud_opacity: Some(opacity), cloud_tint: Some(tint), ..default() }));
+            // No advancing clock or drift: only the optics can change.
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::ZERO);
+            app.update();
+            let arch = app.world().resource::<MainCloudArchetype>();
+            let mut u = arch.uniform;
+            assert!(arch.active && CloudMarch::decide(true, arch.active, u.map_xform.w, true).archetype());
+            assert_eq!(u.optics, expected);
+            assert_eq!(u.ground_bounce.w.to_bits(), (opacity * native.ground_bounce.w).to_bits());
+            u.ground_bounce.w = native.ground_bounce.w;
+            u.optics = native.optics;
+            assert_eq!(uniform_bytes(&u), uniform_bytes(&native), "cloud shape, light, flash and the other lanes must not move");
+        }
+        weather_mod_patch(&mut app, None);
+        app.update();
+        assert_eq!(uniform_bytes(&app.world().resource::<MainCloudArchetype>().uniform), uniform_bytes(&native));
+    }
+
+    #[test]
+    fn weather_mod_envelope_scales_optical_depth_not_the_output_shadow() {
+        let maps = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let lab = GroundLab::default();
+        let w = [1.0, 0.0, 0.0, 0.0];
+        let full = maps.compose_ground_envelope(w, 0.25, &lab, 2);
+        let half = maps.compose_ground_envelope_with_opacity(w, 0.25, &lab, 2, 0.5);
+        let clear = maps.compose_ground_envelope_with_opacity(w, 0.25, &lab, 2, 0.0);
+        assert!(clear.bytes.iter().all(|&b| b == 255));
+        let mut samples = 0;
+        for (&full_t, &half_t) in full.bytes.iter().zip(&half.bytes) {
+            // Avoid the 8-bit encoding's poorly resolved darkest endpoint.
+            if (64..120).contains(&full_t) {
+                samples += 1;
+                let expected = 255.0 * (f32::from(full_t) / 255.0).sqrt();
+                assert!((f32::from(half_t) - expected).abs() <= 1.1);
+            }
+        }
+        assert!(samples > 100, "the comparison must include actual shadow cores");
+    }
+
+    #[test]
+    fn weather_mod_shader_albedo_precedes_lightning_and_thins_both_upper_layers() {
+        let march = include_str!("cloud_archetype_march.wesl");
+        for (start, end, lit, flash) in [
+            ("fn arch_eval_light(", "fn arch_optical_alpha(", "final_lit *= vc_arch.optics.rgb;", "return final_lit + vc_arch.flash.rgb"),
+            ("fn arch_eval_cirrus(", "fn arch_eval_high(", "* vc_arch.optics.rgb;", "col += vc_arch.flash.rgb"),
+            ("fn arch_eval_high(", "fn nvf_trace_archetype_clouds(", "* vc_arch.optics.rgb;", "col += vc_arch.flash.rgb"),
+        ] {
+            let (_, rest) = march.split_once(start).unwrap();
+            let (body, _) = rest.split_once(end).unwrap();
+            assert!(body.find(lit).unwrap() < body.find(flash).unwrap());
+            if start != "fn arch_eval_light(" {
+                assert!(body.contains("arch_optical_alpha("));
+            }
+        }
+        let ibl = include_str!("cloud_ibl.wesl");
+        assert!(ibl.find("mix(cell_lit, ov_lit, overcast_w) * vc_arch.optics.rgb").unwrap() < ibl.find("lit += vc_arch.flash.rgb").unwrap());
+        assert!(ibl.contains("pow(1.0 - alpha, vc_arch.optics.w)"));
+    }
+
+    fn uniform_bytes(uniform: &CloudArchetypeUniform) -> Vec<u8> {
+        let mut buffer = bevy::render::render_resource::encase::UniformBuffer::new(Vec::new());
+        buffer.write(uniform).unwrap();
+        buffer.into_inner()
+    }
+
+    #[test]
+    fn weather_mod_absent_and_empty_keep_native_bits_and_fog_still_changes_lighting() {
+        use crate::codemod_weather::CodemodSkyOverride;
+        use crate::cloud_shadows::{CloudCoverPublished, WeatherCover};
+        let mut native = weather_mod_app();
+        let mut modded = weather_mod_app();
+        for side in [&mut native, &mut modded] {
+            weather_mod_frame(side);
+            let mut sky = side.world_mut().resource_mut::<crate::sky::SkyState>();
+            sky.look.prev = Some(sky.weather.clone());
+            sky.weather.form_id = 2;
+            sky.weather.classification = 4;
+            let mut cover = side.world_mut().resource_mut::<CloudCoverPublished>();
+            let weathers = &mut cover.0.as_mut().unwrap().weathers;
+            weathers[1] = weathers[0];
+            weathers[0] = Some(WeatherCover { id: 2, mean: 0.8, shares: [0.0, 0.0, 0.0, 0.8] });
+        }
+        for (i, patch) in [None, Some(CodemodSkyOverride::default()), Some(CodemodSkyOverride { fog_start: Some(123.0), ..default() })].into_iter().enumerate() {
+            let fade = 0.2 * (i + 1) as f32;
+            for side in [&mut native, &mut modded] {
+                side.world_mut().resource_mut::<crate::sky::SkyState>().look.fade = fade;
+            }
+            weather_mod_patch(&mut modded, patch);
+            let a = weather_mod_frame(&mut native);
+            let b = weather_mod_frame(&mut modded);
+            assert_eq!((a.amount.to_bits(), a.weights.map(f32::to_bits), a.cloud_secs.to_bits()),
+                       (b.amount.to_bits(), b.weights.map(f32::to_bits), b.cloud_secs.to_bits()));
+            assert_eq!(b.mod_amount, None);
+            assert!(!b.lower_advection.shifted());
+            let native_uniform = &native.world().resource::<MainCloudArchetype>().uniform;
+            let modded_uniform = &modded.world().resource::<MainCloudArchetype>().uniform;
+            assert_eq!(modded_uniform.optics, Vec4::ONE);
+            if i < 2 {
+                assert_eq!(uniform_bytes(native_uniform), uniform_bytes(modded_uniform));
+            } else {
+                let clearness = |app: &App| app.world().resource::<crate::sky::SkyState>().physical_sky_clearness();
+                assert!(clearness(&modded) < clearness(&native));
+                assert_ne!(native_uniform.sky_horizon.w.to_bits(), modded_uniform.sky_horizon.w.to_bits());
+            }
+        }
+        let drift = [-0.0_f64, 1.25];
+        let (actual_drift, actual_clock) = LowerAdvection::default().apply(drift, -0.0);
+        assert_eq!(actual_drift.map(f64::to_bits), drift.map(f64::to_bits));
+        assert_eq!(actual_clock.to_bits(), (-0.0_f64).to_bits());
+    }
+
     #[test]
     fn archetype_drift_is_in_the_unit_square_and_wraps() {
         assert_eq!(archetype_drift_uv([0.0, 0.0], 0.0), Vec2::ZERO, "no drift, no time: no offset");
@@ -6653,7 +7108,7 @@ mod tests {
             "let share = drawn_share(amount);",
             "Vec4::new(0.0, high_terms.x * share, high_terms.y, high_terms.z)",
             "sky_horizon: sky_horizon.extend(cirrus_strength * share),",
-            "ground_bounce: ground_bounce.extend(density_mult * day_dens * share),",
+            "ground_bounce: ground_bounce.extend(density_mult * day_dens * share * optics.w),",
         ] {
             assert!(uniform.contains(term), "the uniform: {term}");
         }
@@ -7710,7 +8165,7 @@ mod tests {
         assert_eq!(ground_deck_weights([0.0, 0.0, 0.006, 0.994]), [0.006, 0.994]);
         // The ground map's deck loop takes those weights, not the raw ones.
         let rs = clean(include_str!("cloud_archetypes.rs"));
-        let body = &rs[rs.find("pub fn compose_ground_envelope(").expect("compose_ground_envelope")..];
+        let body = &rs[rs.find("pub(crate) fn compose_ground_envelope_with_opacity(").expect("compose_ground_envelope_with_opacity")..];
         let body = &body[..body.find("\n    }\n").expect("its end")];
         assert!(body.contains("let deck_w = ground_deck_weights(weights);"), "the ground map's deck weights");
         assert!(body.contains("for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {"), "its deck loop");
@@ -8027,6 +8482,16 @@ mod tests {
         let mut moved_rel = base;
         moved_rel.lab18.x = 0.0;
         assert_ne!(ShadowFieldKey::from_uniform(&moved_rel, arr, lut), k0);
+
+        let mut thin = base;
+        thin.ground_bounce.w = 1.0e-7;
+        thin.optics = Vec4::new(1.0, 0.5, 0.0, 0.0001);
+        let thin_key = ShadowFieldKey::from_uniform(&thin, arr, lut);
+        thin.optics.x = 0.0;
+        assert_eq!(ShadowFieldKey::from_uniform(&thin, arr, lut), thin_key, "albedo changes no depth");
+        thin.optics.w = 0.0;
+        thin.ground_bounce.w = 0.0;
+        assert_ne!(ShadowFieldKey::from_uniform(&thin, arr, lut), thin_key, "zero clears even a sub-key-step field");
     }
 
     #[test]

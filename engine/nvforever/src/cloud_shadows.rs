@@ -757,21 +757,48 @@ pub struct CloudShadowOutput {
 #[derive(Resource, Default, Debug)]
 pub struct CloudShadowPublished(pub Option<CloudShadowOutput>);
 
-/// Copy the published output into the sun-visibility resource when it changed (the
-/// Publishes the cloud shadow output to [`SunVisibility`](crate::sun_visibility::SunVisibility)
-/// whenever it changes.
-pub fn publish_cloud_shadows(
+/// Publish the map to sun visibility without changing the producer's map or its jobs.
+pub(crate) fn publish_cloud_shadows(
     published: Res<CloudShadowPublished>,
     mut sink: ResMut<crate::sun_visibility::SunVisibility>,
+    atmo: Option<Res<crate::cloud_archetypes::CloudAtmosphereState>>,
+    march: Option<Res<crate::cloud_archetypes::CloudMarch>>,
+    wanted: Option<Res<CloudCoverWanted>>,
+    mut last_map_share: Local<Option<f32>>,
+    mut held_volume_strength: Local<Option<f32>>,
 ) {
-    if published.is_changed() {
+    // The archetype map already applies drawn_share. The returned layer map and the old
+    // light-volume fronts do not: keep them from bringing back a cleared Physical deck.
+    let atmo = atmo.as_deref().filter(|_| sink.cloud_enabled && wanted.is_some_and(|w| w.0) && !crate::lights::display_clip());
+    let opacity = atmo.map_or(1.0, |s| s.optics.w);
+    let coverage_share = atmo.and_then(|s| s.mod_amount).map_or(1.0, crate::cloud_archetypes::drawn_share);
+    // The light volume integrates the refined march's opacity already. Suppress stale fronts at
+    // exact zero, but do not attenuate partial opacity a second time here.
+    let fallback_share = if opacity == 0.0 { 0.0 } else { coverage_share };
+    let native = held_volume_strength.unwrap_or(sink.cloud_strength);
+    // Zero is already neutral, and may still be the default before hand_over_source runs.
+    if fallback_share != 1.0 && native != 0.0 {
+        *held_volume_strength = Some(native);
+        let strength = native * fallback_share;
+        if sink.cloud_strength != strength {
+            sink.cloud_strength = strength;
+        }
+    } else if held_volume_strength.take().is_some() {
+        sink.cloud_strength = native;
+    }
+    let map_share = if opacity == 0.0 { 0.0 } else if march.is_some_and(|m| m.archetype()) { 1.0 } else { coverage_share * opacity };
+    let share_changed = last_map_share.unwrap_or(1.0) != map_share;
+    if share_changed {
+        *last_map_share = Some(map_share);
+    }
+    if published.is_changed() || share_changed {
         sink.cloud = published.0.as_ref().map(|c| {
             crate::sun_visibility::CloudVisibility {
                 image: c.image.clone(),
                 uv_scale: c.uv_scale,
                 uv_offset: c.uv_offset,
                 plane_height: c.plane_height,
-                strength: c.strength,
+                strength: if map_share == 1.0 { c.strength } else { c.strength * map_share },
             }
         });
     }
@@ -827,7 +854,11 @@ impl Plugin for CloudShadowsPlugin {
 
 /// What the archetype ground map is composed for: the weights and the mean cover in 1/64 steps,
 /// and the lab's terms ([`crate::cloud_archetypes::GroundLab::key`]).
-pub(crate) type GroundMapKey = ([i32; 4], i32, crate::cloud_archetypes::GroundKey);
+pub(crate) type GroundMapKey = ([i32; 4], i32, crate::cloud_archetypes::GroundKey, u8);
+
+fn ground_opacity_key(opacity: f32) -> u8 {
+    if opacity == 0.0 { 0 } else if opacity == 1.0 { 64 } else { ((opacity * 64.0).round() as u8).clamp(1, 63) }
+}
 
 /// Least real time between the starts of two ground map compositions, seconds: at most four a
 /// second, as the cover's own ([`MIN_RECOMPOSE_SECS`]) [design, #5492].
@@ -926,6 +957,10 @@ pub(crate) struct ArchetypeShadowCache {
     /// each composition that lands).
     envelope: Option<Arc<crate::cloud_archetypes::GroundEnvelope>>,
     env_gen: u64,
+    opacity_key: Option<u8>,
+    /// A partial envelope or carve can outlive a request to return to neutral.
+    used_material_since_reset: bool,
+    clock_source: Option<u64>,
     /// The carved map near the camera (cloud_ground_carve.rs): its image, its job and schedule.
     carved: CarvedGround,
     /// The ground map's source last logged: the archetype maps (true) or the weather's layers.
@@ -935,6 +970,26 @@ pub(crate) struct ArchetypeShadowCache {
     /// The producer's own output last replaced, given back when the archetype march stops
     /// drawing ([`override_published`]).
     producer: Option<CloudShadowOutput>,
+}
+
+impl ArchetypeShadowCache {
+    /// Keep ordinary changes on the throttled schedule. Crossing zero or changing source during
+    /// an override invalidates old results before polling, not just the next requested key.
+    fn update_opacity(&mut self, key: u8, source: Option<u64>, snapped: bool) -> bool {
+        let previous = self.opacity_key.replace(key).unwrap_or(64);
+        let source_changed = self.clock_source != source;
+        self.clock_source = source;
+        self.used_material_since_reset |= key != 64;
+        let reset = (previous == 0) != (key == 0)
+            || (self.used_material_since_reset && (source_changed || snapped));
+        if reset {
+            self.used_material_since_reset = key != 64;
+            self.schedule.reset();
+            self.job = None;
+            self.envelope = None;
+        }
+        reset
+    }
 }
 
 /// The carved ground map's state (docs/design/cloud-ground-carve.md): its image (1024 a side), the
@@ -1127,22 +1182,24 @@ pub(crate) fn override_archetype_cloud_shadows(
     // LAB varheight: a raised cloud's shadow lies along the light from the floor's (the fair and
     // broken layers' only: under a full deck there is nothing to raise, and the key stays still).
     ground_lab.raise_shift = crate::cloud_archetypes::ground_raise_shift_for(ground_lab.l19, weights, sky.sun_dir().normalize_or(Vec3::Y));
-    let drift_uv = if let Some(c) = cover.as_deref().and_then(|p| p.0.as_ref()) {
-        crate::cloud_archetypes::archetype_drift_uv_at(c.drift, cloud_secs, day_uv)
-    } else {
-        crate::cloud_archetypes::archetype_drift_uv_at([0.0, 0.0], cloud_secs, day_uv)
-    };
+    let native_drift = cover.as_deref().and_then(|p| p.0.as_ref()).map_or([0.0; 2], |c| c.drift);
+    let (lower_drift, lower_secs) = atmo.as_deref().map_or((native_drift, cloud_secs), |s| s.lower_motion(native_drift, cloud_secs));
+    let drift_uv = crate::cloud_archetypes::archetype_drift_uv_at(lower_drift, lower_secs, day_uv);
 
-    let key = (
-        [
-            (weights[0] * 64.0).round() as i32,
-            (weights[1] * 64.0).round() as i32,
-            (weights[2] * 64.0).round() as i32,
-            (weights[3] * 64.0).round() as i32,
-        ],
-        (mean_cover * 64.0).round() as i32,
-        ground_lab.key(),
-    );
+    let opacity = atmo.as_deref().map_or(1.0, |s| s.optics.w);
+    let material_key = ground_opacity_key(opacity);
+    let snapped_by_change = atmo.as_deref().is_some_and(|s| s.initialized && s.snapped_by_change());
+    let reset_material = cache.update_opacity(material_key, sky.clock_source(), snapped_by_change);
+    let key = if material_key == 0 {
+        ([0; 4], 0, [0; 11], 0) // The clear map does not depend on geometry or the sun.
+    } else {
+        (
+            weights.map(|w| (w * 64.0).round() as i32),
+            (mean_cover * 64.0).round() as i32,
+            ground_lab.key(),
+            material_key,
+        )
+    };
     let own = cache.image.as_ref() == Some(&current.image) || cache.carved.image.as_ref() == Some(&current.image);
     if !own {
         cache.producer = Some(current.clone());
@@ -1183,14 +1240,14 @@ pub(crate) fn override_archetype_cloud_shadows(
     // (`NVF_PLAY_DEBUG_CLOUD_PHASE`) the atmosphere snaps on every frame and the clouds stand
     // still, and a carved map forgotten each frame never landed (round 2).
     cache.carved.schedule.new_frame();
-    if atmo.as_deref().is_some_and(|s| s.initialized && s.snapped_by_change()) {
+    if snapped_by_change || reset_material {
         cache.carved.forget();
     }
     match cache.schedule.next(key, real.elapsed_secs_f64(), snapped) {
         GroundCompose::Wait => {}
         GroundCompose::Now => {
             let started = std::time::Instant::now();
-            let envelope = archetypes.compose_ground_envelope(weights, mean_cover, &ground_lab, crate::cloud_archetypes::ENVELOPE_WORKERS);
+            let envelope = archetypes.compose_ground_envelope_with_opacity(weights, mean_cover, &ground_lab, crate::cloud_archetypes::ENVELOPE_WORKERS, opacity);
             note_envelope_time(stats.as_deref_mut(), started.elapsed().as_secs_f32() * 1000.0);
             if let Some(mut img) = images.get_mut(&handle) {
                 img.data = Some(envelope.bytes.clone());
@@ -1203,7 +1260,7 @@ pub(crate) fn override_archetype_cloud_shadows(
             cache.job = Some(AsyncComputeTaskPool::get().spawn(async move {
                 let started = std::time::Instant::now();
                 // On the compute pool: the carve's cap on threads, beside the game's own.
-                let envelope = maps.compose_ground_envelope(weights, mean_cover, &ground_lab, crate::cloud_ground_carve::carve_workers());
+                let envelope = maps.compose_ground_envelope_with_opacity(weights, mean_cover, &ground_lab, crate::cloud_ground_carve::carve_workers(), opacity);
                 (envelope, started.elapsed().as_secs_f32() * 1000.0)
             }));
         }
@@ -1221,7 +1278,8 @@ pub(crate) fn override_archetype_cloud_shadows(
     // Gated on the drawn uniform's weights, the ones `cell_sigma` reads, so the carve is on exactly
     // while the march it mirrors has cells to draw (the atmosphere's are a frame ahead of them).
     let carve_on = crate::cloud_ground_carve::ground_mode() == crate::cloud_ground_carve::GroundMode::Carved
-        && uniform.is_some_and(|u| u.weights.x + u.weights.y > crate::cloud_ground_carve::CELLS_CUT)
+        && opacity > 0.0
+        && uniform.is_some_and(|u| u.optics.w > 0.0 && u.weights.x + u.weights.y > crate::cloud_ground_carve::CELLS_CUT)
         && !cache.carved.failed
         && archetypes.carve.is_some()
         && cam_pos.is_some()
@@ -1345,7 +1403,13 @@ fn carve_ground(
             }
         }
     }
-    let (Some(u), Some(cam), Some(envelope)) = (uniform, cam, cache.envelope.clone()) else { return handle };
+    let (Some(mut u), Some(cam), Some(envelope)) = (uniform, cam, cache.envelope.clone()) else { return handle };
+    // A job's column and envelope must use the same opacity even when they came from different
+    // frames. Albedo does not affect the carve, including its unchanged-input test.
+    if u.optics.w != envelope.opacity {
+        u.ground_bounce.w = (f64::from(u.ground_bounce.w) / f64::from(u.optics.w) * f64::from(envelope.opacity)) as f32;
+    }
+    u.optics = Vec4::ONE;
     let cam_xz = Vec2::new(cam.x, cam.z);
     let light = Vec3::new(u.light_dir.x, u.light_dir.y, u.light_dir.z).normalize_or(Vec3::Y);
     // Under the receivers' fade the ground shows no cloud shadow: nothing is composed, and the
@@ -2188,6 +2252,11 @@ pub struct CloudShadowWork {
 }
 
 impl CloudShadowWork {
+    /// Backdrop classification is available even while the absolute cover is pending.
+    pub(crate) fn cover_backdrops(&self) -> &[String] {
+        &self.cover_left_out
+    }
+
     /// The flat layers' own mean transmittance ([`flat_transmittance`]) and their plane while Cloud
     /// shadows is on and the dome draws layers whose alpha is read: with the dome's own weights each
     /// frame, so through a weather fade it goes from the one weather's to the other's as the dome's
@@ -2901,6 +2970,108 @@ mod tests {
     }
 
     #[test]
+    fn weather_mod_clear_gates_fallback_shadows_without_mutating_the_producer() {
+        use crate::cloud_archetypes::{CloudAtmosphereState, CloudMarch, MIN_DRAWN_AMOUNT};
+        use crate::sun_visibility::SunVisibility;
+        let mut app = App::new();
+        let mut atmo = CloudAtmosphereState::default();
+        atmo.mod_amount = Some(MIN_DRAWN_AMOUNT);
+        app.insert_resource(atmo)
+            .insert_resource(SunVisibility { cloud_enabled: true, cloud_strength: 0.7, ..default() })
+            .insert_resource(CloudCoverWanted(true))
+            .insert_resource(CloudMarch::Refined)
+            .insert_resource(CloudShadowPublished(Some(CloudShadowOutput {
+                image: Handle::default(), uv_scale: Vec2::ONE, uv_offset: Vec2::ZERO,
+                plane_height: 1.0, strength: 0.8,
+            })))
+            .add_systems(Update, publish_cloud_shadows);
+        let strengths = |app: &App| {
+            let vis = app.world().resource::<SunVisibility>();
+            (vis.cloud.as_ref().unwrap().strength.to_bits(), vis.cloud_strength.to_bits())
+        };
+        app.update();
+        assert_eq!(strengths(&app), (0, 0));
+        assert_eq!(app.world().resource::<CloudShadowPublished>().0.as_ref().unwrap().strength.to_bits(), 0.8_f32.to_bits());
+        // An archetype map already has its own draw share, even as the old volume front fades.
+        app.insert_resource(CloudMarch::Archetype);
+        app.update();
+        assert_eq!(strengths(&app), (0.8_f32.to_bits(), 0));
+        app.world_mut().resource_mut::<CloudAtmosphereState>().mod_amount = None;
+        app.update();
+        assert_eq!(strengths(&app), (0.8_f32.to_bits(), 0.7_f32.to_bits()));
+
+        app.world_mut().resource_mut::<CloudAtmosphereState>().optics.w = 0.5;
+        app.update();
+        assert_eq!(strengths(&app), (0.8_f32.to_bits(), 0.7_f32.to_bits()), "neither density-scaled producer needs a second attenuation");
+        app.insert_resource(CloudMarch::Refined);
+        app.update();
+        assert_eq!(strengths(&app), (0.4_f32.to_bits(), 0.7_f32.to_bits()), "only the temporary layer map approximates partial opacity");
+        app.world_mut().resource_mut::<CloudAtmosphereState>().optics.w = 0.0;
+        app.update();
+        assert_eq!(strengths(&app), (0, 0), "stale map and light volume cannot restore shadows at zero");
+        app.world_mut().resource_mut::<CloudAtmosphereState>().optics.w = 1.0;
+        app.update();
+        assert_eq!(strengths(&app), (0.8_f32.to_bits(), 0.7_f32.to_bits()));
+    }
+
+    #[test]
+    fn weather_mod_first_volume_strength_handover_survives_suppression() {
+        use crate::cloud_archetypes::{CloudAtmosphereState, CloudMarch, MIN_DRAWN_AMOUNT};
+        use crate::graphics::{Graphics, Preset};
+        use crate::sun_visibility::SunVisibility;
+        let mut app = App::new();
+        let mut atmo = CloudAtmosphereState::default();
+        atmo.mod_amount = Some(MIN_DRAWN_AMOUNT);
+        app.insert_resource(atmo)
+            .insert_resource(Graphics { cloud_shadows: true, ..Graphics::preset(Preset::Vanilla) })
+            .insert_resource(CloudMarch::Refined)
+            .init_resource::<CloudShadows>()
+            .init_resource::<CloudCoverWanted>()
+            .init_resource::<CloudShadowPublished>()
+            .init_resource::<SunVisibility>()
+            .add_systems(Update, (
+                follow_graphics,
+                follow_switch,
+                hand_over_source.run_if(source_due),
+                // Pin the allowed interleaving: the menu's queued row change is applied
+                // after the native handover check but before the volume and shadow sinks.
+                |mut commands: Commands, mut picked: Local<bool>| {
+                    if !*picked {
+                        commands.queue(|world: &mut World| world.resource_mut::<Graphics>().volumetric_clouds = true);
+                        *picked = true;
+                    }
+                },
+                // The request written at the start of follow_volume; no renderer needed.
+                |g: Res<Graphics>, mut wanted: ResMut<CloudCoverWanted>| wanted.0 = g.volumetric_clouds,
+                publish_cloud_shadows,
+            ).chain());
+        let strength = |app: &App| app.world().resource::<SunVisibility>().cloud_strength;
+        let native = calibration().strength;
+        assert!(native > 0.0, "run with the default, nonzero native calibration");
+        app.update(); // The late row change enables suppression before the first native write.
+        assert_eq!(strength(&app), 0.0);
+        app.update(); // The one-shot calibration arrives while suppression is still active.
+        assert_eq!(strength(&app), 0.0);
+        app.world_mut().resource_mut::<CloudAtmosphereState>().mod_amount = None;
+        app.update();
+        assert_eq!(strength(&app).to_bits(), native.to_bits(), "release must restore the calibrated strength, not the startup zero");
+
+        app.world_mut().resource_mut::<CloudAtmosphereState>().mod_amount = Some(MIN_DRAWN_AMOUNT);
+        app.insert_resource(CloudMarch::Archetype);
+        app.update();
+        assert_eq!(strength(&app), 0.0, "old volume fronts are still suppressed on a march switch");
+        app.world_mut().resource_mut::<Graphics>().cloud_shadows = false;
+        app.update();
+        assert_eq!(strength(&app).to_bits(), native.to_bits());
+        app.world_mut().resource_mut::<Graphics>().cloud_shadows = true;
+        app.update();
+        assert_eq!(strength(&app), 0.0);
+        app.world_mut().resource_mut::<Graphics>().volumetric_clouds = false;
+        app.update();
+        assert_eq!(strength(&app).to_bits(), native.to_bits());
+    }
+
+    #[test]
     fn cloud_transition_endpoints() {
         let now = weather([Some("now0.dds"), None, None, Some("now3.dds")], [10, 0, 0, 20]);
         let was = weather([None, Some("was1.dds"), None, None], [0, 30, 0, 0]);
@@ -3463,7 +3634,7 @@ mod tests {
             let amount = 0.28 + 0.57 * a_share;
             let (cur, prev) = (lab_archetype_weights(amount, 4), lab_archetype_weights(amount, 1));
             let w: [f32; 4] = std::array::from_fn(|k| prev[k] + (cur[k] - prev[k]) * w_share);
-            (w.map(q), q(amount), [0; 11])
+            (w.map(q), q(amount), [0; 11], 64)
         };
         let distinct = {
             let mut keys: Vec<GroundMapKey> = (0..=7200).map(|i| key_at(i as f32 / 7200.0)).collect();
@@ -3488,7 +3659,7 @@ mod tests {
     /// the key the map holds composes nothing.
     #[test]
     fn the_ground_schedule_composes_at_once_after_a_snap() {
-        let key = |n: i32| -> GroundMapKey { ([n, 0, 0, 0], n, [0; 11]) };
+        let key = |n: i32| -> GroundMapKey { ([n, 0, 0, 0], n, [0; 11], 64) };
         let mut s = GroundSchedule::default();
         assert_eq!(s.next(key(1), 0.0, false), GroundCompose::Now, "the first map");
         assert_eq!(s.next(key(2), 1.0, false), GroundCompose::Start, "a fade's step: off the thread");
@@ -3513,7 +3684,7 @@ mod tests {
     /// meanwhile, and the old job cannot land.
     #[test]
     fn leaving_the_archetype_march_forgets_the_ground_map() {
-        let key = |n: i32| -> GroundMapKey { ([n, 0, 0, 0], n, [0; 11]) };
+        let key = |n: i32| -> GroundMapKey { ([n, 0, 0, 0], n, [0; 11], 64) };
         let mut s = GroundSchedule::default();
         assert_eq!(s.next(key(1), 0.0, false), GroundCompose::Now);
         assert_eq!(s.next(key(2), 1.0, false), GroundCompose::Start);
@@ -3527,6 +3698,47 @@ mod tests {
         let body = &src[src.find("pub(crate) fn override_archetype_cloud_shadows(").expect("the system")..];
         let early = &body[..body.find("let (Some(sky), Some(archetypes)) = (sky, archetypes)").expect("its early return")];
         assert!(early.contains("cache.job = None;\n        cache.schedule.reset();\n        return;"), "{early}");
+    }
+
+    #[test]
+    fn weather_mod_shadow_jobs_do_not_starve_or_survive_opacity_resets() {
+        let key = |n: u8| { ([16, 16, 32, 0], 24, [0; 11], n) };
+        assert_eq!([0.0, 0.0001, 0.5, 0.9999, 1.0].map(ground_opacity_key), [0, 1, 32, 63, 64]);
+        let mut cache = ArchetypeShadowCache::default();
+        assert!(cache.update_opacity(32, Some(1), true));
+        assert_eq!(cache.schedule.next(key(32), 0.0, true), GroundCompose::Now);
+        assert!(!cache.update_opacity(31, Some(1), false));
+        assert_eq!(cache.schedule.next(key(31), 0.3, false), GroundCompose::Start);
+        for i in [30, 29, 28] {
+            assert!(!cache.update_opacity(i, Some(1), false));
+            assert_eq!(cache.schedule.next(key(i), 0.6, false), GroundCompose::Wait);
+        }
+        cache.schedule.landed();
+        assert_eq!(cache.schedule.held(), Some(key(31)), "progress despite a moving target");
+        assert_eq!(cache.schedule.next(key(28), 0.7, false), GroundCompose::Start);
+        let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        cache.job = Some(pool.spawn(async { std::future::pending::<(crate::cloud_archetypes::GroundEnvelope, f32)>().await }));
+        assert!(cache.update_opacity(0, Some(1), false));
+        assert!(cache.job.is_none());
+        cache.schedule.landed();
+        assert_eq!(cache.schedule.held(), None);
+        assert_eq!(cache.schedule.next(key(0), 0.8, false), GroundCompose::Now);
+        assert!(cache.update_opacity(48, Some(1), false));
+        assert_eq!(cache.schedule.next(key(48), 0.9, false), GroundCompose::Now);
+        assert!(cache.update_opacity(48, Some(2), false), "world source changed");
+        assert!(cache.update_opacity(48, Some(2), true), "visual source snapped");
+
+        // The latest requested opacity is already neutral, but the old source's half-opacity
+        // result can still be in flight (or be the last published carve).
+        assert_eq!(cache.schedule.next(key(48), 1.0, false), GroundCompose::Now);
+        assert_eq!(cache.schedule.next(key(32), 1.4, false), GroundCompose::Start);
+        cache.job = Some(pool.spawn(async { std::future::pending::<(crate::cloud_archetypes::GroundEnvelope, f32)>().await }));
+        assert!(!cache.update_opacity(64, Some(2), false), "return to neutral itself remains on the usual cadence");
+        assert!(cache.update_opacity(64, Some(3), false), "a source change still invalidates pre-release work");
+        assert!(cache.job.is_none());
+        cache.schedule.landed();
+        assert_eq!(cache.schedule.held(), None);
+        assert!(!cache.update_opacity(64, Some(4), false), "with no material work left, preserve the native path");
     }
 
     /// A composition that failed (a panic caught on the compute pool lands as `None`) ends the carve
@@ -3576,7 +3788,7 @@ mod tests {
         let body = &src[src.find("\npub(crate) fn override_archetype_cloud_shadows(").expect("the override")..];
         let body = &body[..body.find("\n}\n").expect("its end")];
         let new_frame = body.find("cache.carved.schedule.new_frame();").expect("new_frame");
-        let forget = body.find("s.snapped_by_change()) {\n        cache.carved.forget();").expect("the snap's forget");
+        let forget = body.find("if snapped_by_change || reset_material {\n        cache.carved.forget();").expect("the snap's forget");
         let turn = body.find("carve_ground(&mut cache").expect("the carve's turn");
         assert!(new_frame < forget && forget < turn, "{new_frame} {forget} {turn}");
         let carve = &src[src.find("\nfn carve_ground(").expect("carve_ground")..];

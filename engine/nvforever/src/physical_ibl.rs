@@ -893,6 +893,13 @@ struct CloudIblGpu {
     frames_since_refresh: u32,
     last_cam_xz: Vec2,
     last_amount: f32,
+    last_optics: Vec4,
+}
+
+fn cloud_optics_need_refresh(last: Vec4, now: Vec4) -> bool {
+    last != now && (last == Vec4::ONE || now == Vec4::ONE
+        || (last.w == 0.0) != (now.w == 0.0)
+        || (last - now).abs().max_element() >= 1.0 / 64.0)
 }
 
 fn init_cloud_ibl_gpu(
@@ -1036,6 +1043,7 @@ fn init_cloud_ibl_gpu(
         frames_since_refresh: CLOUD_IBL_REFRESH_INTERVAL,
         last_cam_xz: Vec2::ZERO,
         last_amount: -1.0,
+        last_optics: Vec4::ONE,
     });
 }
 
@@ -1158,6 +1166,7 @@ fn write_physical_ibl(
     }
 
     let amount = arch_extracted.as_deref().map_or(0.0, |a| a.uniform.map_xform.w);
+    let optics = arch_extracted.as_deref().map_or(Vec4::ONE, |a| a.uniform.optics);
     let flashing_now = arch_extracted
         .as_deref()
         .is_some_and(|a| a.uniform.flash.truncate().max_element() > 1e-4);
@@ -1172,6 +1181,7 @@ fn write_physical_ibl(
         || gpu.was_flashing
         || moved_far
         || amount_moved
+        || cloud_optics_need_refresh(gpu.last_optics, optics)
         || gpu.frames_since_refresh >= CLOUD_IBL_REFRESH_INTERVAL;
 
     if should_refresh {
@@ -1193,6 +1203,7 @@ fn write_physical_ibl(
         gpu.frames_since_refresh = 0;
         gpu.last_cam_xz = cam_xz;
         gpu.last_amount = amount;
+        gpu.last_optics = optics;
     }
     gpu.was_gpu_active = true;
     gpu.was_flashing = flashing_now;
@@ -2147,6 +2158,18 @@ mod tests {
             );
             assert!(r.ratio.is_finite() && r.ratio > 0.0, "{elevation} deg: {r:?}");
         }
+    }
+
+    #[test]
+    fn weather_mod_ibl_refreshes_for_material_changes_and_release() {
+        let a = Vec4::ONE;
+        let tinted = Vec4::new(1.0, 0.2, 0.5, 1.0);
+        assert!(!cloud_optics_need_refresh(a, a));
+        assert!(cloud_optics_need_refresh(a, tinted));
+        assert!(!cloud_optics_need_refresh(tinted, Vec4::new(1.0, 0.201, 0.5, 1.0)));
+        assert!(cloud_optics_need_refresh(tinted, Vec4::new(1.0, 0.25, 0.5, 1.0)));
+        assert!(cloud_optics_need_refresh(tinted, a));
+        assert!(cloud_optics_need_refresh(Vec4::new(1.0, 0.2, 0.5, 0.001), Vec4::new(1.0, 0.2, 0.5, 0.0)));
     }
 
     #[test]

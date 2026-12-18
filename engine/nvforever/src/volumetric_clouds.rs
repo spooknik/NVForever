@@ -1365,7 +1365,7 @@ pub fn ambient_colour(parts: &[(f32, [f32; 3])]) -> [f32; 3] {
 /// current weather, set 1 the one fading out) weighted by its visible share of the cover
 /// (`CloudCoverOutput::layer_cover`: alpha × fade weight × what the layers in front of it on
 /// the dome let through).
-fn cloud_parts(sky: &SkyState, layer_cover: &[[f32; 4]; 2], layer_weathers: &[Option<u32>; 2]) -> Vec<(f32, [f32; 3])> {
+fn cloud_parts(sky: &SkyState, layer_cover: &[[f32; 4]; 2], layer_weathers: &[Option<u32>; 2], tint: Option<[f32; 3]>) -> Vec<(f32, [f32; 3])> {
     // Each set's weather by the ID it had when the cover was composed: a fade started or
     // turned round since renames today's sets, a weather gone since counts for nothing.
     let by_id = |id: Option<u32>| [Some(&sky.weather), sky.look.prev.as_ref()].into_iter().flatten().find(|w| Some(w.form_id) == id);
@@ -1373,7 +1373,7 @@ fn cloud_parts(sky: &SkyState, layer_cover: &[[f32; 4]; 2], layer_weathers: &[Op
     for (set, id) in layer_weathers.iter().enumerate() {
         let Some(w) = by_id(*id) else { continue };
         for (layer, cover) in layer_cover[set].iter().enumerate() {
-            parts.push((*cover, sky.cloud_color_for(w, layer)));
+            parts.push((*cover, tint.unwrap_or_else(|| sky.native_cloud_color(w, layer))));
         }
     }
     parts
@@ -2124,7 +2124,9 @@ impl Plugin for VolumetricCloudsPlugin {
             // While the row is on and on the frame it goes off (its images released); nothing otherwise.
             .add_systems(Update, follow_noise.run_if(noise_in_use).before(follow_volume))
             // After the cover is published.
-            .add_systems(Update, (count_sky_jumps, follow_volume).chain().run_if(volume_in_use).after(crate::cloud_shadows::publish_cloud_cover))
+            .add_systems(Update, (count_sky_jumps, follow_volume).chain().run_if(volume_in_use)
+                .after(crate::cloud_shadows::publish_cloud_cover)
+                .after(crate::cloud_archetypes::advance_cloud_atmosphere))
             // Once this frame's camera is known to be under water or not, and before the medium's
             // handover reads the request.
             .add_systems(
@@ -2135,7 +2137,7 @@ impl Plugin for VolumetricCloudsPlugin {
             // change is sent to the render world and before visibility is worked out.
             .add_systems(
                 PostUpdate,
-                (show_volume.run_if(volume_in_use), hide_flat_layers.run_if(flat_layers_follow))
+                (show_volume.run_if(volume_in_use), hide_flat_layers)
                     .chain()
                     .after(crate::medium::follow_medium)
                     .before(bevy::asset::AssetEventSystems)
@@ -2359,18 +2361,24 @@ struct Follow {
 /// (#3032 decision 9), as does the water camera while its own reflected volume is warming.
 pub const FLAT_CLOUD_LAYER: usize = 20;
 
-/// Whether the flat cloud layers are on [`FLAT_CLOUD_LAYER`] ([`hide_flat_layers`] puts them
-/// back on the world's layer when the volume goes).
+/// Whether the replaced flat layers are currently routed away from the world layer.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct FlatLayersMoved(bool);
+struct FlatLayersMoved {
+    routed: bool,
+    held_clear: bool,
+    release_since: Option<std::time::Duration>,
+}
 
-fn flat_layers_follow(shown: Res<CloudVolumeShown>, moved: Res<FlatLayersMoved>) -> bool {
-    shown.0 || moved.0
+// A stalled cover or render acknowledgement must not hide the ordinary fallback indefinitely.
+const CLEAR_RELEASE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn physical_clouds() -> bool {
+    nvf_assets::authored::physical_pbr() && !crate::lights::display_clip()
 }
 
 /// The weather's flat cloud layers and their render layers ([`hide_flat_layers`]).
 type FlatLayers<'w, 's> = Query<'w, 's, (Entity, &'static crate::sky::CloudLayer, Option<&'static RenderLayers>), Without<CloudVolumeProxy>>;
-
+type FlatHandoff<'w> = (Option<Res<'w, MediumRequest>>, Option<Res<'w, MediumOutput>>, Option<Res<'w, crate::medium::MediumLink>>, Option<Res<'w, Time<Real>>>);
 /// After [`show_volume`] has decided whether the volume draws this frame: while it draws, the
 /// flat cloud layers move to [`FLAT_CLOUD_LAYER`] for the auxiliary views,
 /// and back to the world's layer (implicit layer 0) in the frame
@@ -2387,21 +2395,56 @@ fn hide_flat_layers(
     mut moved: ResMut<FlatLayersMoved>,
     flat: FlatLayers,
     (cover, sky): (Option<Res<CloudCoverPublished>>, Option<Res<SkyState>>),
+    (atmo, work): (Option<Res<crate::cloud_archetypes::CloudAtmosphereState>>, Option<Res<crate::cloud_shadows::CloudShadowWork>>),
+    (request, output, link, real): FlatHandoff<'_>,
 ) {
+    // Cover can publish before the medium's new trace is on screen. From a settled clear
+    // override, keep the replaced flats out until the volume is actually shown, or has
+    // nothing usable to trace. Do not hide the ordinary fallback after a pipeline failure.
+    let request = request.as_deref();
+    let amount = atmo.as_deref().and_then(|s| s.mod_amount);
+    let releasing = !shown.0 && request.is_some_and(|r| r.wanted) && physical_clouds()
+        && sky.as_deref().is_some_and(|s| s.codemod_override.as_deref().is_none_or(|o| o.physical_cloud_fields().coverage.is_none()));
+    let still_clear = atmo.as_deref().is_some_and(|s| s.clear_release_frame)
+        || amount.is_some_and(|a| a <= crate::cloud_archetypes::MIN_DRAWN_AMOUNT);
+    let warming = request.is_some_and(|r| r.trace.is_some() || r.pending);
+    let available = request.is_some_and(|r| r.clear_release_available)
+        && !output.zip(link).is_some_and(|(o, l)| l.failed_for(o.epoch));
+    let now = real.as_deref().map_or(std::time::Duration::ZERO, Time::elapsed);
+    // Keep the same deadline across temporary loss of availability and after expiry. Only
+    // arriving at the volume, leaving this release, or a new override clears the deadline.
+    let release_since = if releasing && (still_clear || (moved.release_since.is_some() && (amount.is_some() || warming))) {
+        moved.release_since.or_else(|| available.then_some(now))
+    } else { None };
+    let held_clear = available && (still_clear || warming)
+        && release_since.is_some_and(|since| now.saturating_sub(since) < CLEAR_RELEASE_LIMIT);
+    let suppress = shown.0 || held_clear;
+    let next = FlatLayersMoved { routed: suppress, held_clear, release_since };
+    if !suppress && !moved.routed {
+        if *moved != next {
+            *moved = next;
+        }
+        return;
+    }
     let aux = RenderLayers::layer(FLAT_CLOUD_LAYER);
-    let left_out = cover.as_deref().and_then(|c| c.0.as_ref()).map_or(&[][..], |c| c.left_out.as_slice());
+    // Auxiliary cameras can see the regular flat layer. During a held clear release
+    // they must not see the native cloud deck either.
+    let hidden = RenderLayers::none();
+    let published = cover.as_deref().and_then(|c| c.0.as_ref()).map_or(&[][..], |c| c.left_out.as_slice());
+    let left_out = if held_clear { work.as_deref().map_or(published, |w| w.cover_backdrops()) } else { published };
     for (e, cl, layers) in &flat {
         let backdrop = !left_out.is_empty() && sky.as_deref().and_then(|s| cl.texture(s)).is_some_and(|t| left_out.iter().any(|l| l == t));
-        let hide = shown.0 && !backdrop;
-        let on_aux = layers.is_some_and(|l| *l == aux);
-        if hide && !on_aux {
-            commands.entity(e).insert(aux.clone());
-        } else if !hide && on_aux {
+        if suppress && !backdrop {
+            let route = if held_clear { &hidden } else { &aux };
+            if layers != Some(route) {
+                commands.entity(e).insert(route.clone());
+            }
+        } else if layers.is_some_and(|l| *l == aux || (moved.held_clear && *l == hidden)) {
             commands.entity(e).remove::<RenderLayers>();
         }
     }
-    if moved.0 != shown.0 {
-        moved.0 = shown.0;
+    if *moved != next {
+        *moved = next;
     }
 }
 
@@ -2427,12 +2470,13 @@ fn follow_volume(
     mut proxy: Query<&mut Transform, (With<CloudVolumeProxy>, Without<FlyCam>)>,
     mut active: ResMut<VolumeActive>,
     streamer: Option<Res<crate::world::Streamer>>,
-    (noise_set, mut state, presets, creator, governed): (
+    (noise_set, mut state, presets, creator, governed, atmo): (
         Option<Res<CloudNoise>>,
         Local<Follow>,
         Option<Res<crate::tone_presets::TonePresets>>,
         Option<Res<nvf_play::creator::CreatorMenu>>,
         Option<Res<crate::quality_governor::QualityOverrides>>,
+        Option<Res<crate::cloud_archetypes::CloudAtmosphereState>>,
     ),
     #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     tune: Option<Res<crate::volumetric_clouds_tune::CloudTune>>,
@@ -2449,7 +2493,7 @@ fn follow_volume(
     }
     if !on {
         if request.wanted || request.trace.is_some() {
-            *request = MediumRequest { sky_cuts: request.sky_cuts, ..default() };
+            *request = MediumRequest { sky_cuts: request.sky_cuts, opacity_cuts: request.opacity_cuts, ..default() };
         }
         if let Some(e) = state.entity.take() {
             commands.entity(e).try_despawn();
@@ -2495,8 +2539,11 @@ fn follow_volume(
     // cloud layer to compose a cover from.
     let cloudless = empty.is_some_and(|e| e.0);
     let pending = sky.is_some() && !indoors && !cloudless;
-    if !request.wanted || request.trace.is_some() || request.level != level || request.pending != pending {
-        *request = MediumRequest { wanted: true, trace: None, sky_cuts: request.sky_cuts, level, pending };
+    let clear_release_available = pending && refused.as_ref().is_none_or(|r| r.0.is_none())
+        && noise_set.as_ref().is_none_or(|n| n.failed != Some(n.activation));
+    if !request.wanted || request.trace.is_some() || request.level != level || request.pending != pending
+        || request.clear_release_available != clear_release_available {
+        *request = MediumRequest { wanted: true, trace: None, sky_cuts: request.sky_cuts, opacity_cuts: request.opacity_cuts, level, pending, clear_release_available };
     }
     if state.told_level != Some(level) {
         state.told_level = Some(level);
@@ -2613,6 +2660,9 @@ fn follow_volume(
         (Some(s), Some(c)) => blend_covers(c.contributors(s), &c.weathers),
         _ => None,
     };
+    let physical = nvf_assets::authored::physical_pbr();
+    let physical_atmo = atmo.as_deref().filter(|_| physical_clouds());
+    let mod_amount = physical_atmo.and_then(|s| s.mod_amount);
     let reason = match (sky.as_deref(), cover.0.as_ref()) {
         (None, _) => Some("no sky"),
         _ if indoors => Some("indoors"),
@@ -2620,7 +2670,8 @@ fn follow_volume(
         (_, None) if cloudless => Some("a weather without cloud layers"),
         (_, None) => Some("no cloud cover"),
         _ if blended.is_none() => Some("a live weather's own cover is not composed yet: the weather is shown flat"),
-        _ if blended.is_some_and(|b| !has_cover(b.amount)) && !matches!(aids.view, CloudView::Cover | CloudView::Vigour) => Some("a clear sky: the cover is empty"),
+        _ if mod_amount.map_or_else(|| blended.is_some_and(|b| !has_cover(b.amount)), |v| v <= crate::cloud_archetypes::MIN_DRAWN_AMOUNT)
+            && !matches!(aids.view, CloudView::Cover | CloudView::Vigour) => Some("a clear sky: the cover is empty"),
         _ => None,
     };
     if let Some(r) = reason {
@@ -2646,7 +2697,16 @@ fn follow_volume(
     });
     // The live tuning's effective aids on top of the start values (#3032 stage 2e).
     let input = inputs(sky, c, &blended, temporal, cloud_preset);
-    let input = physical_sun_hue(aids.apply(input), nvf_assets::authored::physical_pbr());
+    let mut input = physical_sun_hue(aids.apply(input), physical);
+    // This is the Physical fallback only; the standalone refined path keeps its raw amount.
+    if let Some(amount) = mod_amount {
+        input.amount = amount;
+        input.density *= crate::cloud_archetypes::drawn_share(amount);
+    }
+    if let Some(s) = physical_atmo {
+        // Applies only while this refined volume is used. It never feeds the archetype extinction.
+        input.density *= s.optics.w;
+    }
     // The level's probe spacing (the far buffer's scale is the medium's, by the request's level).
     let input = drawn_inputs(VolumeInputs { probe: Some(level.probe_factor()), ..input });
     // A weather the medium cannot use is shown flat, not repaired.
@@ -2724,9 +2784,10 @@ fn follow_volume(
 /// back in the frame it goes under, not the one after.
 fn trace_above_water(submerged: Option<Res<crate::underwater::CameraSubmerged>>, mut request: ResMut<MediumRequest>, mut told: Local<bool>) {
     let under = submerged.is_some_and(|s| s.0);
-    if under && (request.trace.is_some() || request.pending) {
+    if under && (request.trace.is_some() || request.pending || request.clear_release_available) {
         request.trace = None;
         request.pending = false;
+        request.clear_release_available = false;
         if !std::mem::replace(&mut *told, true) {
             info!("volumetric clouds: none (the camera is under water)");
         }
@@ -2832,9 +2893,15 @@ fn count_sky_jumps(
     mut request: ResMut<MediumRequest>,
     mut last: Local<Option<crate::medium::SkyMark>>,
     mut cuts: Local<u32>,
+    (atmo, mut last_clear): (Option<Res<crate::cloud_archetypes::CloudAtmosphereState>>, Local<Option<bool>>),
     #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     tune: Option<Res<crate::volumetric_clouds_tune::CloudTune>>,
 ) {
+    // Clearing or restoring the volume must not blend with the other side's history.
+    let clear = physical_clouds() && atmo.is_some_and(|s| s.optics.w == 0.0);
+    if last_clear.replace(clear).is_some_and(|before| before != clear) {
+        request.opacity_cuts = request.opacity_cuts.wrapping_add(1);
+    }
     let Some(s) = sky.as_deref() else { return };
     let mark = crate::medium::SkyMark {
         weather: s.weather.form_id,
@@ -2896,21 +2963,24 @@ fn inputs(sky: &SkyState, c: &CloudCoverOutput, blended: &BlendedCover, temporal
     // `physical_cloud_light`; graphics-enhanced.md §3.25), and composed without the
     // tonemapper's inverse ([`compose_uniform`]).
     let daylight = nvf_assets::authored::physical_pbr().then(|| sky.physical_cloud_light());
+    let patch = sky.codemod_override.as_deref();
+    let (coverage, tint) = if physical_clouds() {
+        let fields = patch.map(|o| o.physical_cloud_fields()).unwrap_or_default();
+        (fields.coverage, fields.tint)
+    } else {
+        (patch.and_then(|o| o.cloud_coverage), patch.and_then(|o| o.cloud_tint))
+    };
     START.inputs(VolumeInputs {
         plane_height: c.plane_height,
         above_ground: crate::cloud_shadows::plane_above_ground(),
         uv_scale: c.uv_scale,
         drift: c.drift,
-        amount: sky
-            .codemod_override
-            .as_deref()
-            .and_then(|o| o.cloud_coverage)
-            .unwrap_or(blended.amount),
+        amount: coverage.unwrap_or(blended.amount),
         bias: sky_bias(sky.weather.classification, sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0).map(|w| w.classification), sky.look.fade),
         light_dir,
         light_strength,
         sunlight: scale_rgb(daylight.map_or_else(|| sky.color(ColorType::Sunlight), |d| d.sun), sun_mult),
-        ambient: ambient_colour(&cloud_parts(sky, &blended.layer_cover, &blended.layer_weathers)),
+        ambient: ambient_colour(&cloud_parts(sky, &blended.layer_cover, &blended.layer_weathers, tint)),
         sky_scale: sky.sky_scale(),
         display_clip: crate::lights::display_clip(),
         temporal,
@@ -4201,13 +4271,13 @@ pub(crate) mod tests {
         let mut sky = SkyState::default();
         (sky.weather, sky.look.prev, sky.look.fade) = (tinted(1, [255, 0, 0]), Some(tinted(2, [0, 0, 255])), 0.1);
         let cover = [[1.0, 0.0, 0.0, 0.0], [0.0; 4]];
-        let blue = ambient_colour(&cloud_parts(&sky, &cover, &[Some(2), None]));
+        let blue = ambient_colour(&cloud_parts(&sky, &cover, &[Some(2), None], None));
         assert!(blue[2] > blue[0], "the old weather's cover keeps the old weather's colour: {blue:?}");
-        let red = ambient_colour(&cloud_parts(&sky, &cover, &[Some(1), Some(2)]));
+        let red = ambient_colour(&cloud_parts(&sky, &cover, &[Some(1), Some(2)], None));
         assert!(red[0] > red[2], "{red:?}");
         // A weather no longer shown counts for nothing.
         sky.look.prev = None;
-        assert_eq!(ambient_colour(&cloud_parts(&sky, &cover, &[Some(2), None])), [0.0; 3]);
+        assert_eq!(ambient_colour(&cloud_parts(&sky, &cover, &[Some(2), None], None)), [0.0; 3]);
     }
 
     #[test]

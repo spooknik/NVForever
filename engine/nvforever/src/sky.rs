@@ -2469,6 +2469,10 @@ impl SkyState {
         if let Some(tint) = self.codemod_override.as_deref().and_then(|o| o.cloud_tint) {
             return tint;
         }
+        self.native_cloud_color(w, layer)
+    }
+
+    pub(crate) fn native_cloud_color(&self, w: &Weather, layer: usize) -> [f32; 3] {
         w.cloud_color_with(&self.climate, layer, self.hour, self.weather_visual_overrides.cloud_colors.get(&w.form_id))
     }
 

@@ -57,6 +57,7 @@ struct CloudArchetypeUniform {
     lab19: vec4<f32>,
     lab20: vec4<f32>,
     lab21: vec4<f32>,
+    optics: vec4<f32>,
 }
 
 // Pass 1 bindings (@group(0): IBL compose inputs/outputs, @group(1): CloudArchetypeGpu).
@@ -599,7 +600,7 @@ fn arch_deck_shade(uv: vec2<f32>, here_a: f32) -> f32 {
 }
 
 fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
-    if dir.y <= 0.005 || vc_arch.sky_upper.w < 0.5 || vc_arch.map_xform.w <= 0.002 {
+    if dir.y <= 0.005 || vc_arch.sky_upper.w < 0.5 || vc_arch.map_xform.w <= 0.002 || vc_arch.optics.w == 0.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let domain_h = max(vc_arch.domain.y, 1.0);
@@ -691,7 +692,7 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                     }
                     ov_lit = ov_lit * (shade * floor_k * storm_k);
                 }
-                var lit = mix(cell_lit, ov_lit, overcast_w);
+                var lit = mix(cell_lit, ov_lit, overcast_w) * vc_arch.optics.rgb;
                 if flash_peak > 1e-4 {
                     let d_f = length(vc_arch.flash_pos.xyz - pos);
                     lit += vc_arch.flash.rgb * (0.16 + 1.8 * exp(-d_f * max(vc_arch.flash_pos.w, 1e-6)));
@@ -711,17 +712,21 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
             let tc = select(rc.y, rc.z, rc.y <= 0.0);
             if tc > 0.0 && tc < 420000.0 {
                 let hit_xz = (origin + dir * tc).xz;
-                let uv_c = hit_xz * 0.68 * inv_span + vc_arch.map_xform.xy;
+                let veil_uv = select(vc_arch.map_xform.xy, vc_arch.lab11.zw, vc_arch.lab10.x > 0.0);
+                let uv_c = hit_xz * 0.68 * inv_span + veil_uv;
                 let w = vc_arch.weights;
                 var c_a = 0.0;
                 if w.x > 0.005 { c_a += w.x * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 0, 2.0).a; }
                 if w.y > 0.005 { c_a += w.y * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 1, 2.0).a; }
                 if w.z > 0.005 { c_a += w.z * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 2, 2.0).a; }
                 if w.w > 0.005 { c_a += w.w * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 3, 2.0).a; }
-                let alpha = clamp(c_a * cirrus_strength * 0.42 * vc_arch.lab5.w * smoothstep(420000.0, 190000.0, tc), 0.0, 0.35);
+                var alpha = clamp(c_a * cirrus_strength * 0.42 * vc_arch.lab5.w * smoothstep(420000.0, 190000.0, tc), 0.0, 0.35);
+                if vc_arch.optics.w != 1.0 {
+                    alpha = 1.0 - pow(1.0 - alpha, vc_arch.optics.w);
+                }
                 if alpha > 1e-4 {
                     let ph_c = min(mix(0.62, ibl_hg(cos_t, 0.64), 0.50), 2.8);
-                    let c_col = vc_arch.sun_color.rgb * (0.58 * ph_c) + mix(vc_arch.sky_horizon.rgb, vc_arch.sky_upper.rgb, 0.45) * 0.42;
+                    let c_col = (vc_arch.sun_color.rgb * (0.58 * ph_c) + mix(vc_arch.sky_horizon.rgb, vc_arch.sky_upper.rgb, 0.45) * 0.42) * vc_arch.optics.rgb;
                     accum += trans * c_col * alpha;
                     trans *= (1.0 - alpha);
                 }
@@ -755,7 +760,12 @@ fn cloud_ibl_compose(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cloud_rgb = clouds.rgb;
 
     let overcast_cover = clamp((vc_arch.weights.z + vc_arch.weights.w) * vc_arch.map_xform.w, 0.0, 1.0);
-    let ground_atten = select(1.0, mix(1.0, 0.78, overcast_cover), dir.y < 0.0);
+    // The existing overcast ground attenuation is cloud transmission, not albedo.
+    var deck_t = mix(1.0, 0.78, overcast_cover);
+    if vc_arch.optics.w != 1.0 {
+        deck_t = pow(deck_t, vc_arch.optics.w);
+    }
+    let ground_atten = select(1.0, deck_t, dir.y < 0.0);
 
     let diff_col = max((base * ibl.sun_color.w * ground_atten) * cloud_t + cloud_rgb * 0.85, vec3<f32>(0.0));
     let spec_col = max((base * ground_atten) * cloud_t + cloud_rgb + sun_term * cloud_t, vec3<f32>(0.0));

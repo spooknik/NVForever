@@ -659,12 +659,22 @@ pub struct MediumRequest {
     pub trace: Option<SourceFrame>,
     /// Counts the sky's jumps ([`sky_cut`]) the source has seen: a change drops the history.
     pub sky_cuts: u32,
+    /// Main temporal resolve only; the water mirror reconstructs its image afresh.
+    pub(crate) opacity_cuts: u32,
     /// The level the row asks for: the far buffer's scale ([`scale_in_force`]). A change is a change of
     /// the size the render world wants, so the image and the history are made again once ([`plan`]).
     pub level: CloudLevel,
     /// With no trace this frame: one is to come (outdoors, above water, with a cover that is
     /// composed or being composed). A loading screen waits for it ([`clouds_wait`]).
     pub pending: bool,
+    /// An intentional clear frame can hand back to this source (outdoors, usable renderer).
+    pub(crate) clear_release_available: bool,
+}
+
+impl MediumRequest {
+    pub(crate) fn main_history_cuts(&self) -> u32 {
+        self.sky_cuts.wrapping_add(self.opacity_cuts)
+    }
 }
 
 /// One frame of the cloud source's inputs to the trace.
@@ -874,6 +884,10 @@ impl MediumLink {
 
     pub fn set_run(&self, run: HistoryRun) {
         self.with(|s| s.run = Some(run));
+    }
+
+    pub(crate) fn failed_for(&self, epoch: u32) -> bool {
+        self.run().is_some_and(|run| run.epoch == epoch && run.failed)
     }
 
     fn run(&self) -> Option<HistoryRun> {
@@ -1144,7 +1158,7 @@ fn hold_loading_screen(loading: Option<ResMut<nvf_play::loading::Loading>>, requ
     let wait = if loading.active() && request.wanted {
         let run = link.run().filter(|r| r.epoch == output.epoch).unwrap_or_default();
         // A jump of the sky the history has not seen yet: the next frame's cut.
-        let casts = if run.sky_cuts == request.sky_cuts { run.casts } else { 0 };
+        let casts = if run.sky_cuts == request.main_history_cuts() { run.casts } else { 0 };
         let now = CloudsNow { wanted: request.wanted, tracing: request.trace.is_some(), pending: request.pending, drawn: output.ready, casts, failed: run.failed };
         clouds_wait(&now, casts_needed(*MODE, medium_tile()))
     } else {
@@ -2060,7 +2074,7 @@ fn extract_medium(
         distance_scale: t.distance_scale,
         noise: t.noise,
         weather: t.weather,
-        sky_cuts: request.sky_cuts,
+        sky_cuts: request.main_history_cuts(),
         owner: main.map(|m| m.0),
         camera,
     });
@@ -2161,6 +2175,11 @@ fn prepare_medium(
             state(erosion)
         );
     }
+    // Early NoView/NoImage exits also publish a report for this epoch. Do not carry a
+    // terminal verdict from the old view or image into that report.
+    history.composer_failed = false;
+    history.passes_failed = false;
+    history.drew = false;
     history.pending = Some(Written { epoch: trace.epoch, frame: now, view: None, size: UVec2::ZERO, ok: false, cause: WriteCause::NoView });
     let mode = *MODE;
     for (entity, main, view, resolution, msaa, jitter) in &views {

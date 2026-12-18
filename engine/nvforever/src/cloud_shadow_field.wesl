@@ -49,6 +49,7 @@ struct CloudArchetypeUniform {
     lab19: vec4<f32>,
     lab20: vec4<f32>,
     lab21: vec4<f32>,
+    optics: vec4<f32>,
 }
 
 const SHADOW_SIZE: u32 = 256u;
@@ -608,6 +609,10 @@ fn march_sun_slice(uv0: vec2<f32>, h0: f32, steps: u32) -> f32 {
 @compute @workgroup_size(8, 8, 1)
 fn shadow_march(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= SHADOW_SIZE || gid.y >= SHADOW_SIZE {
+        return;
+    }
+    if vc_arch.optics.w == 0.0 {
+        textureStore(shadow_out, vec2<i32>(gid.xy), vec4<f32>(0.0));
         return;
     }
     let uv = (vec2<f32>(gid.xy) + 0.5) / f32(SHADOW_SIZE);

@@ -586,12 +586,12 @@ fn deck_at(env: &GroundEnvelope, uv: Vec2) -> f32 {
 
 /// A texel's transmittance: the envelope's own law (`compose_ground_envelope`:
 /// `clamp(exp(-tau clamp(opt, 0, 1.25)) inv_ref, 0, 1)`) with the deck's part as the envelope has it
-/// and the carved column entering as its own transmittance, `opt = deck + depth tau_c / tau`, so
-/// with no deck and no overcast lift `T = exp(-depth tau_c)`: at `depth` 1 the march's own column
-/// transmittance, held at the envelope's floor (`exp(-tau 1.25)`, 0.012 in fair weather).
+/// and the carved column entering as its own transmittance. `tau_c` already includes the job's
+/// opacity via the march's extinction; only the deck and the native depth ceiling still need it.
 fn carved_t(env: &GroundEnvelope, deck: f32, tau_c: f32, depth: f32) -> f32 {
     let tau = env.tau.max(1e-3);
-    let t = (-tau * (deck + depth * tau_c / tau).clamp(0.0, OPT_MAX)).exp().clamp(0.0, 1.0);
+    let opt = deck * env.opacity + depth * tau_c / tau;
+    let t = (-tau * opt.clamp(0.0, OPT_MAX * env.opacity)).exp().clamp(0.0, 1.0);
     (t * env.inv_ref).clamp(0.0, 1.0)
 }
 
@@ -1213,7 +1213,7 @@ mod tests {
     /// lift, floored at the envelope's `exp(-tau 1.25)`; the deck's part adds as the envelope's.
     #[test]
     fn a_texel_takes_the_columns_own_transmittance() {
-        let env = GroundEnvelope { bytes: Vec::new(), deck_opt: Vec::new(), tau: 3.55, inv_ref: 1.0 };
+        let env = GroundEnvelope { bytes: Vec::new(), deck_opt: Vec::new(), tau: 3.55, inv_ref: 1.0, opacity: 1.0 };
         assert!((carved_t(&env, 0.0, 1.0, 1.0) - (-1.0f32).exp()).abs() < 1e-6);
         assert!((carved_t(&env, 0.0, 0.5, 2.0) - (-1.0f32).exp()).abs() < 1e-6, "the depth scale");
         assert_eq!(carved_t(&env, 0.0, 0.0, 1.0), 1.0);
@@ -1226,6 +1226,19 @@ mod tests {
         assert_eq!(parse_ground_depth(Some("10")), Some(DEPTH_MAX));
         assert_eq!(parse_ground_depth(Some("0")), Some(DEPTH_MIN));
         assert_eq!(parse_ground_depth(Some("x")), None);
+    }
+
+    #[test]
+    fn weather_mod_carve_scales_the_deck_and_the_clamp_without_scaling_the_column_twice() {
+        let full = GroundEnvelope { bytes: Vec::new(), deck_opt: Vec::new(), tau: 2.8, inv_ref: 1.0, opacity: 1.0 };
+        let half = GroundEnvelope { opacity: 0.5, ..full.clone() };
+        for column in [0.0, 1.0, 20.0] {
+            let native = carved_t(&full, 0.4, column, 1.0);
+            // The column arrives already thinned by the uniform, including for a clamped core.
+            assert!((carved_t(&half, 0.4, column * 0.5, 1.0) - native.sqrt()).abs() < 1e-6);
+        }
+        let clear = GroundEnvelope { opacity: 0.0, ..full };
+        assert_eq!(carved_t(&clear, 0.4, 0.0, 1.0), 1.0);
     }
 
     /// The region: recentred only off by more than RECENTRE texels (wrapping round the map).

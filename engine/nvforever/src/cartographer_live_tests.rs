@@ -1301,9 +1301,8 @@ fn script_answers(a: &mut App) -> Vec<XVal> {
     .collect()
 }
 
-/// A Code Mods weather layer that patches the zenith colour, the fog and the wind half way
-/// (`Override` at weight 0.5), so the fold blends with its base (`VanillaWeatherBase`, the game's
-/// fade) and the snapshot gives the folded fog and wind back.
+/// A Code Mods weather layer that patches the zenith colour, fog, wind and cloud controls half
+/// way (`Override` at weight 0.5), using the game's fade for the fold base.
 fn install_half_layer(a: &mut App) {
     use nvf_play::codemod_p2a::fnv_codemod::modifiers::{BlendMode, InstanceGeneration, LayerName, OwnerScope, SessionEpoch, TierKind};
     use nvf_play::codemod_p2a::fnv_codemod::phase2a::{LayerMeta, Phase2aAction, Phase2aCommand, Phase2aHost, Rgb, WeatherLayerPatch};
@@ -1315,6 +1314,8 @@ fn install_half_layer(a: &mut App) {
         fog_end: Some(5000.0),
         fog_color: Some(Rgb::new(0.1, 0.9, 0.2)),
         wind_vector: Some([300.0, 50.0, 0.0]),
+        cloud_coverage: Some(0.35),
+        cloud_speed: Some(0.5),
         ..Default::default()
     };
     a.world().resource::<nvf_play::codemod_p2a::Phase2aBridge>().apply_action(Phase2aAction::Command(Phase2aCommand::SetWeatherLayer {
@@ -1334,9 +1335,9 @@ fn play_frame(a: &mut App, secs: f32) {
 
 /// #5492, the maintainer's condition (15 Dec 2026): a graphics setting does not change what
 /// scripts and Code Mods see. Two play loops, the Volumetric clouds row and the archetype march on
-/// in one and off in the other, a Code Mods layer patching the zenith, the fog and the wind half
-/// way in both, fed the same scripts and clock: SetWeather, a turn, a third weather, ForceWeather
-/// to a third weather and to the weather fading in, a transition time, TimeScale changes with a
+/// in one and off in the other, a Code Mods layer patching the zenith, fog, wind and cloud
+/// controls half way in both, fed the same scripts and clock: SetWeather, a turn, a third weather,
+/// ForceWeather to a third weather and to the weather fading in, a transition time, TimeScale changes with a
 /// hitch, the row switched off in a stretched fade (`Time` running, the drawn fade easing) and on
 /// again, waits and saves. Every frame the scripts' and the Code Mods'
 /// view is the same in both, the game's snapshot at each save too; the drawn fade is still under
@@ -1345,10 +1346,16 @@ fn play_frame(a: &mut App, secs: f32) {
 #[test]
 fn a_graphics_setting_changes_nothing_scripts_or_code_mods_see() {
     const DT: f32 = 0.1;
+    use crate::cloud_archetypes::{advance_cloud_atmosphere, CloudAtmosphereState};
     let mut on = lockstep_play_app(true);
     let mut off = lockstep_play_app(false);
-    install_half_layer(&mut on);
-    install_half_layer(&mut off);
+    for side in [&mut on, &mut off] {
+        side.init_resource::<CloudAtmosphereState>().add_systems(
+            Update,
+            advance_cloud_atmosphere.after(crate::codemod_weather::sync_and_fold),
+        );
+        install_half_layer(side);
+    }
     let mut frames = 0u32;
     // What the comparisons saw, so the test cannot pass on constants: a fractional
     // GetCurrentWeatherPercent, IsRaining 0 and 1, an outgoing weather, the folded fog.
@@ -1388,6 +1395,9 @@ fn a_graphics_setting_changes_nothing_scripts_or_code_mods_see() {
     };
     run(&mut on, &mut off, 1.0, "settled");
     assert!(on.world().resource::<SkyState>().codemod_override.is_some(), "the layer is folded");
+    for side in [&on, &off] {
+        assert!(side.world().resource::<CloudAtmosphereState>().mod_amount.is_some(), "the folded coverage drives the atmosphere");
+    }
     // SetWeather to the rain: the record's fade is 30 s; the drawn one, stretched, 120 s.
     both(&mut on, &mut off, "SetWeather OwnedWeatherC 1");
     run(&mut on, &mut off, 60.0, "SetWeather");
